@@ -105,7 +105,7 @@ Cleanup removes the user document, all sessions, favourites, search history,
 local subscription records, and the current GridFS profile picture. Device
 credentials, guest data, and device search quotas remain because they belong to
 the installation and can be shared with other accounts. Account deletion does
-not cancel App Store, Google Play, or RevenueCat billing; the app should show
+not cancel App Store subscriptions or stop Apple billing; the app should show
 this before the user submits the request.
 
 The API starts a cleanup task on startup and checks every 60 seconds while the
@@ -141,11 +141,14 @@ The existing `/terms-of-service` and `/api/terms-of-service` URLs continue to se
 the same updated terms. Content and shared styling live in `legal_pages.py`.
 No additional dependencies or environment variables are required.
 
-Both policies were revised on September 29, 2026 to describe the standard
+Both policies were revised on December 7, 2026 specifically for the iOS app
+distributed through the Apple App Store. Subscription payment, renewal,
+cancellation, and refund instructions refer to Apple. Google Maps / Places
+remains disclosed as a restaurant-search provider. The policies describe the standard
 15-day grace period, password confirmation, sign-out on every device, login
 cancellation before the deadline, irreversible deletion after the deadline,
 the immediate-deletion option, deleted account data, retained device/guest data,
-and separate store subscription cancellation. The mobile app must connect its
+and separate App Store subscription cancellation. The mobile app must connect its
 account-deletion controls to the API and display the returned deadline.
 Reference: [Apple's account-deletion guidance](https://developer.apple.com/support/offering-account-deletion-in-your-app/).
 
