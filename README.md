@@ -102,10 +102,10 @@ Login at or after the deadline cannot restore the account, even if cleanup has
 not run yet. Simply refreshing a token does not cancel deletion.
 
 Cleanup removes the user document, all sessions, favourites, search history,
-local subscription records, and the current GridFS profile picture. Device
-credentials, guest data, and device search quotas remain because they belong to
-the installation and can be shared with other accounts. Account deletion does
-not cancel App Store subscriptions or stop Apple billing; the app should show
+local subscription records, and the current GridFS profile picture. Legacy device
+credentials, guest data, and device search quotas remain separately stored;
+they no longer grant access or determine account quotas. Account deletion does
+not cancel App Store or Google Play subscriptions or stop store billing; the app should show
 this before the user submits the request.
 
 The API starts a cleanup task on startup and checks every 60 seconds while the
@@ -141,14 +141,16 @@ The existing `/terms-of-service` and `/api/terms-of-service` URLs continue to se
 the same updated terms. Content and shared styling live in `legal_pages.py`.
 No additional dependencies or environment variables are required.
 
-Both policies were revised on December 7, 2026 specifically for the iOS app
-distributed through the Apple App Store. Subscription payment, renewal,
-cancellation, and refund instructions refer to Apple. Google Maps / Places
+Both policies were revised on December 8, 2026 for the iOS app distributed
+through the Apple App Store. They describe mandatory accounts and three free
+searches per registered account, followed by an active Pro subscription for
+further searching. Payment, renewal, cancellation and refund wording is
+App Store focused; Android and Google Play are outside these policies. Google Maps / Places
 remains disclosed as a restaurant-search provider. The policies describe the standard
 15-day grace period, password confirmation, sign-out on every device, login
 cancellation before the deadline, irreversible deletion after the deadline,
 the immediate-deletion option, deleted account data, retained device/guest data,
-and separate App Store subscription cancellation. The mobile app must connect its
+and separate store subscription cancellation. The mobile app must connect its
 account-deletion controls to the API and display the returned deadline.
 Reference: [Apple's account-deletion guidance](https://developer.apple.com/support/offering-account-deletion-in-your-app/).
 
@@ -182,6 +184,267 @@ EULA metadata, as requested in the rejection notice.
   operational practice, including the account-deletion API described above.
 - The terms link to Apple's Standard EULA unless the App Store listing supplies
   a custom EULA. Confirm that matches the app's App Store Connect configuration.
-- Update the policy text and revision date when data practices or terms change. Updated readme
+- Update the policy text and revision date when data practices or terms change.
 
 Reference: [Apple's subscription review guidelines](https://developer.apple.com/app-store/review/guidelines/#subscriptions).
+
+
+## Mandatory accounts and account search quotas
+
+### Architecture and enforcement
+
+The existing FastAPI application in `server.py` uses Motor/MongoDB, hashed
+passwords, email verification through Resend, signed JWT access/refresh tokens,
+revocable sessions, GridFS profile images, Google Places searches, and RevenueCat
+subscription sync. Favourites and search history already used account IDs; they
+remain owner scoped. Previously anonymous JWT sessions could access features,
+device quotas controlled searches, profile images were public, and subscription
+sync trusted mobile assertions. Those paths are now protected or replaced.
+
+Registered, verified accounts are required for all feature APIs. Registration,
+login, verification/resend, public policies, health checks and the API documentation
+remain public. `/api/auth/me` also lets an authenticated unverified account inspect
+its verification state; deletion and logout are available to those accounts.
+Legacy anonymous tokens and refresh tokens are rejected with `403 ACCOUNT_REQUIRED`.
+
+New accounts persist `users.search_count = 0`. Only successful Google Places
+searches (including zero results) spend one free search, through a conditional
+MongoDB `$inc` where `search_count < 3`. A failed provider request or invalid
+payload spends no credit. Concurrent requests can deliver at most three free
+responses; requests losing the quota race return `403`. Google requests that
+lose that race may still incur provider costs. Clearing history does not reset
+usage. Active Pro searches do not spend free credits. Logout, login, new device
+registration, reinstalling, and changing local storage cannot reset the account
+counter. Each separate newly registered account gets its own allowance.
+
+Existing account counters are preserved. A legacy account missing `search_count`
+is initialized once, atomically, from its stored search-history count capped at
+three. Historical device usage cannot reliably be assigned to an account and is
+not imported. Guest data is neither exposed nor automatically merged; legacy
+records remain stored pending an approved retention/migration decision. Back up
+MongoDB before rollout and review this legacy-account initialization choice.
+No production database was changed during implementation.
+
+### Subscription verification and setup
+
+Set `REVENUECAT_SECRET_API_KEY` to the project's **server-only REST v1 secret**.
+The backend requests `GET https://api.revenuecat.com/v1/subscribers/{jwt_user_id}`
+and checks the `dishfinder_pro` entitlement and its matching subscription. It
+uses the provider's expiration (including an explicit provider grace period),
+refund status, store and sandbox state. Client `active`, plan and expiry values
+cannot grant Pro. Previously synced client-only grants are not trusted.
+
+Search, subscription status and sync recheck RevenueCat each time. This avoids
+relying on client refreshes or cached grants for cancellation, refunds or
+transfers. A cancelled subscription stays active until its verified expiry;
+expiry/refund removes access. An exhausted free allowance then returns `403
+SEARCH_LIMIT_REACHED`. Provider/network/malformed-response errors return `503
+SUBSCRIPTION_VERIFICATION_UNAVAILABLE` and spend no credit. There is no outage
+fallback to a previous paid grant. This design adds a RevenueCat request per
+search/status/sync; monitor provider rate limits in production.
+
+With no RevenueCat key, free accounts may still use their three searches, but
+subscription sync and previously stored paid accounts fail closed with `503`.
+Configure the key before releasing purchases. `REVENUECAT_ALLOW_SANDBOX=false`
+is the default; enable it only on a staging backend for store sandbox tests.
+A subscription must have a matching subscription record and a non-null expiry;
+non-expiring promotional/lifetime entitlements are outside these monthly/annual
+plans.
+
+Mobile clients must call RevenueCat `logIn` with the authenticated `user.id`
+before purchase/restore, and clear the SDK identity at logout. Confirm the iOS
+and Android apps/products share the intended RevenueCat project and
+`dishfinder_pro` entitlement. Review RevenueCat's restore/transfer configuration
+to prevent unintended sharing between DishFinder accounts. SDK price and pending
+plan fields remain supported as **display metadata only**, never entitlements.
+`/auth/me` and other data responses provide a locally verified snapshot; use the
+subscription-status endpoint for a fresh provider check.
+
+Provider references: [REST v1 authentication](https://www.revenuecat.com/docs/api-v1),
+[Customer Info schema](https://www.revenuecat.com/docs/api-v1/customer-info-model).
+
+### Updated and new APIs
+
+Use `Authorization: Bearer <access_token>` on every feature API.
+`X-Device-Token` is optional for registered accounts; existing valid device
+credentials remain accepted. Registration/login/refresh no longer require
+installation enrollment. Keep using refresh rotation and discard tokens at logout.
+
+| Method | Endpoint | Behavior |
+| --- | --- | --- |
+| POST | `/api/auth/register` | Create an account with exactly 3 free searches; email verification required. |
+| POST | `/api/auth/login`, `/api/auth/refresh` | Issue account JWTs; return persistent usage in `user`. |
+| GET | `/api/auth/me`, `/api/users/me`, `/api/users/{user_id}` | Account details plus quota/Pro snapshot; path IDs must match JWT identity. |
+| POST | `/api/search` | Verified account required; enforce account quota or verified active Pro. |
+| GET | `/api/subscriptions/status/me`, `/api/subscriptions/status/{user_id}` | Fresh backend verification of the account subscription. |
+| POST | `/api/subscriptions/sync` | Accept existing SDK payload; independently verify with RevenueCat. |
+| POST / GET / DELETE | Existing `/api/favourites` routes | Owner scoped; list/save/delete responses include usage status. |
+| GET | `/api/search-history/me`, `/api/search-history/{user_id}` | Owner scoped recent history with usage status. |
+| DELETE | `/api/search-history/me` | **New:** clear own history, retain usage count. |
+| DELETE | `/api/search-history/me/{history_id}` | **New:** delete own entry; another account's entry returns 404. |
+| GET | `/api/users/profile-picture/{image_id}` | **Changed:** bearer auth and ownership required. |
+| POST | `/api/auth/anonymous`, `/api/users` | Legacy routes return `403 ACCOUNT_REQUIRED`; no guest session issued. |
+| GET | Terms/privacy paths documented above | Public, updated account-based App Store policies. |
+
+Existing account deletion, image upload/delete, verification and logout routes
+remain available. Missing, expired, invalid or revoked JWTs return `401`;
+unverified feature access returns `403 EMAIL_NOT_VERIFIED`; cross-account path
+access returns `403`; invalid request bodies return `422`. Exhaustion errors now
+use structured `detail` rather than the old plain string, so update error handling
+in both mobile clients. Profile image loaders must send bearer credentials.
+
+### Database changes
+
+- `users.search_count`: integer, starts at `0`, counts free searches used, capped
+  at `3` by atomic updates. Persists independently of sessions and history.
+- `users.subscription_verified_at` and `subscriptions.subscription_verified_at`:
+  server verification timestamps. Only server-verified grants are recognized.
+- Existing user subscription mirrors and the unique per-user subscription record
+  receive RevenueCat-derived plan, product, expiry and status. Client display
+  metadata remains on `subscriptions`; obsolete user price mirrors are cleared
+  at sync.
+- Existing favourites/history `user_id` ownership and indexes are reused. No new
+  collections or indexes are required. Legacy device collections remain for old
+  client compatibility and are no longer used to enforce account quotas.
+
+### Request and response examples
+
+Register (no device token required):
+
+```http
+POST /api/auth/register
+Content-Type: application/json
+
+{"email":"person@example.com","password":"a-long-private-password"}
+```
+
+`201` response excerpt (verify email before feature access):
+
+```json
+{
+  "access_token": "<jwt>",
+  "refresh_token": "<rotating-jwt>",
+  "token_type": "bearer",
+  "code": "VERIFICATION_REQUIRED",
+  "user": {
+    "id": "<account-id>",
+    "email": "person@example.com",
+    "is_email_verified": false,
+    "search_count": 0,
+    "free_searches_remaining": 3,
+    "searches_remaining": 3,
+    "pro": false,
+    "subscription_type": "free"
+  }
+}
+```
+
+Search:
+
+```http
+POST /api/search
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"dish_name":"pizza","latitude":24.86,"longitude":67.01,"radius_miles":3}
+```
+
+First successful search response excerpt:
+
+```json
+{
+  "results": [],
+  "results_beyond_radius": [],
+  "radius_miles": 3,
+  "message": "success",
+  "user_id": "<account-id>",
+  "search_count": 1,
+  "free_searches_remaining": 2,
+  "searches_remaining": 2,
+  "pro": false,
+  "subscription_type": "free",
+  "pro_expires_at": null
+}
+```
+
+Fourth free attempt returns `403`:
+
+```json
+{
+  "detail": {
+    "code": "SEARCH_LIMIT_REACHED",
+    "message": "Your three free searches are used. Upgrade to Pro to continue.",
+    "user_id": "<account-id>",
+    "search_count": 3,
+    "free_searches_remaining": 0,
+    "searches_remaining": 0,
+    "pro": false,
+    "subscription_type": "free",
+    "pro_expires_at": null
+  }
+}
+```
+
+Sync after the mobile SDK completes purchase/restore:
+
+```http
+POST /api/subscriptions/sync
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"entitlement_identifier":"dishfinder_pro","active":true,"plan":"annual"}
+```
+
+A verified active annual subscription returns this excerpt:
+
+```json
+{
+  "user_id": "<account-id>",
+  "subscription_type": "annual",
+  "pro": true,
+  "pro_expires_at": "2027-12-08T12:00:00Z",
+  "will_renew": true,
+  "subscription_status": "active",
+  "search_count": 3,
+  "free_searches_remaining": 0,
+  "searches_remaining": "unlimited"
+}
+```
+
+The response uses RevenueCat's actual state, even when the request asserts a
+different state. Use `GET /api/subscriptions/status/me` with the same bearer header
+to fetch fresh status. `free_searches_remaining` is always a number;
+`searches_remaining` keeps the existing number-or-`"unlimited"` convention.
+
+### Verification and release tasks
+
+Run `python -m unittest discover -v` after installing `requirements-test.txt`.
+Tests use isolated Mongo mocks and HTTP provider responses; no production data,
+paid purchases or live search requests are involved. Coverage includes concurrent
+quota exhaustion, logout/login/refresh/new-install persistence, independent account
+budgets, legacy initialization, guest rejection, JWT failures and refresh replay,
+verification gates, favourites/history/image isolation, history deletion without
+quota reset, failed searches, forged SDK claims, RevenueCat outages/malformed
+responses, expiry, refunds, sandbox rejection, cancellation and grace periods.
+The existing account deletion, database lifecycle and email tests also run.
+Implementation verification: all 38 tests passed with the pinned dependencies
+in `requirements-test.txt`; Python compilation and `git diff --check` also passed.
+
+Before release:
+
+1. Set the backend RevenueCat secret, confirm entitlement/product mapping and
+   restore/transfer behavior, and exercise real sandbox purchase/restore/renewal,
+   cancellation and refund flows for both stores on a staging backend.
+2. Validate concurrent conditional updates against a staging MongoDB instance;
+   the automated suite uses mongomock rather than a live replica set.
+3. Update both mobile apps for mandatory sign-in, account-bound RevenueCat IDs,
+   structured exhaustion errors, authenticated image loading, and server quotas.
+   Native app sources are outside this repository.
+4. Obtain client/legal review before publishing the revised policies, especially
+   the mandatory-account change, per-account allowance, legacy data retention,
+   and App Store purchase references. These hosted policies cover the iOS App
+   Store app only. Confirm App Store configuration, iOS SDK data collection and
+   existing legal terms match the shipped iOS app. No new refund,
+   retention duration or legal-right guarantees were added. This backend serves
+   the revised pages immediately when deployed, so coordinate policy approval
+   with deployment.

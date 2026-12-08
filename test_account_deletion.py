@@ -21,7 +21,18 @@ with patch.dict(os.environ, {
 
 class AsyncCursor:
     def __init__(self, cursor):
-        self.cursor = iter(cursor)
+        self.cursor = iter(cursor) if isinstance(cursor, list) else cursor
+
+    def sort(self, *args):
+        self.cursor = self.cursor.sort(*args)
+        return self
+
+    def limit(self, count):
+        self.cursor = self.cursor.limit(count)
+        return self
+
+    async def to_list(self, length):
+        return list(self.cursor)[:length]
 
     def __aiter__(self):
         return self

@@ -3,8 +3,9 @@
 Run `python migrate_device_id_to_account.py --dry-run` first.  It only rewrites
 records whose `user_id` is literally a known legacy device ID, then removes the
 obsolete `device_id` field. User IDs and their existing favourites/history are
-otherwise retained, so account registration can upgrade an anonymous document
-without losing data.
+otherwise retained. This legacy ownership repair does not convert guest
+identities into registered accounts. Mandatory-account registration creates a
+separate account and does not claim or expose legacy guest data.
 """
 import argparse
 import asyncio
