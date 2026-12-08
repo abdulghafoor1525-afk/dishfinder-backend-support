@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 from typing import Literal, Optional
 import asyncio
 from contextlib import suppress
@@ -49,15 +50,8 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "")
 JWT_ALGORITHM = os.environ.get("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.environ.get("REFRESH_TOKEN_EXPIRE_DAYS", "30"))
-# Keep guest sessions usable during transient refresh failures. The separate
-# installation credential recovers their identity and quota after expiry.
-ANONYMOUS_ACCESS_TOKEN_EXPIRE_DAYS = max(
-    7, int(os.environ.get("ANONYMOUS_ACCESS_TOKEN_EXPIRE_DAYS", "7"))
-)
-ANONYMOUS_REFRESH_TOKEN_EXPIRE_DAYS = max(
-    ANONYMOUS_ACCESS_TOKEN_EXPIRE_DAYS,
-    int(os.environ.get("ANONYMOUS_REFRESH_TOKEN_EXPIRE_DAYS", str(REFRESH_TOKEN_EXPIRE_DAYS))),
-)
+REVENUECAT_SECRET_API_KEY = os.environ.get("REVENUECAT_SECRET_API_KEY", "")
+REVENUECAT_ALLOW_SANDBOX = os.environ.get("REVENUECAT_ALLOW_SANDBOX", "false").lower() == "true"
 GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "")
 EMAIL_VERIFICATION_EXPIRE_MINUTES = max(
     15, int(os.environ.get("EMAIL_VERIFICATION_EXPIRE_MINUTES", "60"))
@@ -93,7 +87,7 @@ auth_router = APIRouter(prefix="/api/auth")
 
 
 class UserCreate(BaseModel):
-    """Resume the guest identity belonging to this installation."""
+    """Legacy guest payload, retained only to return an upgrade error."""
     model_config = ConfigDict(extra="forbid")
 
 
@@ -224,6 +218,7 @@ def safe_user(user: dict) -> dict:
         result.pop(private_field, None)
     # Accounts created before email verification was introduced remain valid.
     result.setdefault("is_email_verified", True)
+    result.update(access_status(user))
     return result
 
 
@@ -248,8 +243,7 @@ async def purge_account(user: dict) -> None:
             await fs.delete(ObjectId(image_id))
         except gridfs.errors.NoFile:
             pass
-    # Installation credentials and quotas are shared with guest identities and
-    # other accounts. Deleting them would reset the device's free-search limit.
+    # Retain legacy installation records separately; account quotas live on users.
     await users_collection.delete_one({"id": user_id, "deletion_status": "deleting"})
 
 
@@ -367,11 +361,7 @@ def verification_result_page(
 
 def create_access_token(user: dict, session_id: str) -> str:
     now = utcnow()
-    expires_at = (
-        now + timedelta(days=ANONYMOUS_ACCESS_TOKEN_EXPIRE_DAYS)
-        if user.get("is_anonymous")
-        else now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
+    expires_at = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     return jwt.encode(
         {"sub": user["id"], "sid": session_id, "typ": "access", "jti": str(uuid.uuid4()), "iat": now, "exp": expires_at},
         JWT_SECRET,
@@ -380,11 +370,7 @@ def create_access_token(user: dict, session_id: str) -> str:
 
 
 def session_expire_days(user: dict) -> int:
-    return (
-        ANONYMOUS_REFRESH_TOKEN_EXPIRE_DAYS
-        if user.get("is_anonymous")
-        else REFRESH_TOKEN_EXPIRE_DAYS
-    )
+    return REFRESH_TOKEN_EXPIRE_DAYS
 
 
 def create_refresh_token(user: dict, session_id: str) -> str:
@@ -396,30 +382,20 @@ def create_refresh_token(user: dict, session_id: str) -> str:
     )
 
 
-async def quota_user(user: dict, quota_id: str) -> dict:
-    """Project device usage onto an account without storing it on the account."""
-    # Claim a legacy account's migration destination atomically. Persist the
-    # destination before applying its floor so retries after a crash are safe
-    # and simultaneous logins on different devices cannot migrate it twice.
-    if not user.get("legacy_quota_migrated"):
-        legacy = await users_collection.find_one_and_update(
-            {"id": user["id"], "legacy_quota_id": {"$exists": False}, "legacy_quota_migrated": {"$ne": True}},
-            {"$set": {"legacy_quota_id": quota_id}},
-            return_document=ReturnDocument.AFTER,
-        ) or await users_collection.find_one({"id": user["id"]})
-        if legacy and not legacy.get("legacy_quota_migrated"):
-            legacy_count = min(FREE_SEARCH_LIMIT, max(0, legacy.get("search_count", 0)))
-            if legacy_count:
-                await device_quotas_collection.update_one(
-                    {"_id": legacy["legacy_quota_id"]}, {"$max": {"search_count": legacy_count}}
-                )
-            await users_collection.update_one(
-                {"id": user["id"]}, {"$set": {"legacy_quota_migrated": True}}
-            )
-    quota = await device_quotas_collection.find_one({"_id": quota_id})
-    if quota is None:
-        raise HTTPException(status_code=401, detail="Device registration required")
-    return {**user, "_quota_id": quota_id, "search_count": quota["search_count"]}
+async def account_usage(user: dict) -> dict:
+    """Initialize legacy accounts once; device counters never affect account usage."""
+    if "search_count" not in user:
+        count = min(FREE_SEARCH_LIMIT, await search_history_collection.count_documents({"user_id": user["id"]}))
+        await users_collection.update_one(
+            {"id": user["id"], "search_count": {"$exists": False}},
+            {"$set": {"search_count": count}},
+        )
+        user = await users_collection.find_one({"id": user["id"]})
+    return user
+
+
+async def optional_device(x_device_token: Optional[str] = Header(default=None)) -> Optional[dict]:
+    return await require_device(x_device_token) if x_device_token else None
 
 
 async def require_device(x_device_token: Optional[str] = Header(default=None)) -> dict:
@@ -432,13 +408,13 @@ async def require_device(x_device_token: Optional[str] = Header(default=None)) -
 
 
 async def bind_session_device(session: dict, device: dict) -> dict:
-    """A bearer session cannot be moved to a fresh device to reset its quota."""
+    """Preserve optional legacy refresh-session device binding."""
     if session.get("device_id") and session["device_id"] != device["_id"]:
         raise HTTPException(status_code=401, detail="Session belongs to another device")
     if not session.get("device_id"):
         bound = await sessions_collection.find_one_and_update(
             {"id": session["id"], "device_id": {"$exists": False}},
-            {"$set": {"device_id": device["_id"], "quota_id": device["quota_id"]}},
+            {"$set": {"device_id": device["_id"]}},
             return_document=ReturnDocument.AFTER,
         )
         session = bound or await sessions_collection.find_one({"id": session["id"]})
@@ -480,17 +456,17 @@ async def register_device(
     return {"device_token": raw_token}
 
 
-async def issue_session(user: dict, device: dict, session_id: Optional[str] = None) -> dict:
-    """Issue a rotated refresh token bound permanently to this device's quota."""
+async def issue_session(user: dict, device: Optional[dict] = None, session_id: Optional[str] = None) -> dict:
+    """Issue a session; optional legacy device credentials do not affect usage."""
     session_id = session_id or str(uuid.uuid4())
     refresh_token = create_refresh_token(user, session_id)
     expires_at = utcnow() + timedelta(days=session_expire_days(user))
     await sessions_collection.update_one(
         {"id": session_id},
-        {"$set": {"user_id": user["id"], "device_id": device["_id"], "quota_id": device["quota_id"], "refresh_token_hash": token_hash(refresh_token), "expires_at": expires_at, "revoked_at": None, "updated_at": utcnow()}, "$setOnInsert": {"id": session_id, "created_at": utcnow()}},
+        {"$set": {"user_id": user["id"], **({"device_id": device["_id"]} if device else {}), "refresh_token_hash": token_hash(refresh_token), "expires_at": expires_at, "revoked_at": None, "updated_at": utcnow()}, "$setOnInsert": {"id": session_id, "created_at": utcnow()}},
         upsert=True,
     )
-    return {"access_token": create_access_token(user, session_id), "refresh_token": refresh_token, "token_type": "bearer", "user": safe_user(await quota_user(user, device["quota_id"]))}
+    return {"access_token": create_access_token(user, session_id), "refresh_token": refresh_token, "token_type": "bearer", "user": safe_user(await account_usage(user))}
 
 
 async def decode_credentials(credentials: Optional[HTTPAuthorizationCredentials], device: Optional[dict] = None) -> tuple[dict, dict]:
@@ -508,15 +484,13 @@ async def decode_credentials(credentials: Optional[HTTPAuthorizationCredentials]
     user = await users_collection.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    if user.get("is_anonymous"):
+        raise HTTPException(status_code=403, detail={"code": "ACCOUNT_REQUIRED", "message": "Register or log in to continue."})
     if account_deletion_blocks_access(user):
         raise HTTPException(status_code=401, detail="Account deletion requested; sign in again before the deadline to cancel")
-    if device:
-        session = await bind_session_device(session, device)
-    if session.get("quota_id"):
-        user = await quota_user(user, session["quota_id"])
-    else:
-        # Old clients must update before accessing protected data/searches.
-        raise HTTPException(status_code=426, detail="Please update DishFinder to continue")
+    if session.get("expires_at", utcnow()) <= utcnow():
+        raise HTTPException(status_code=401, detail="Session has expired")
+    user = await account_usage(user)
     return user, payload
 
 
@@ -545,7 +519,7 @@ async def require_session_user(
 
 
 async def require_registered_account(user: dict = Depends(require_auth)) -> dict:
-    """Anonymous sessions may search, but cannot own or sync paid subscriptions."""
+    """Subscriptions belong to verified registered accounts."""
     if user.get("is_anonymous"):
         raise HTTPException(status_code=403, detail="Sign in to a DishFinder account before managing subscriptions")
     return user
@@ -565,7 +539,7 @@ def is_pro(user: dict) -> bool:
     if user.get("is_anonymous"):
         return False
     expiry = user.get("pro_expires_at")
-    return bool(user.get("pro")) and (expiry is None or expiry > utcnow())
+    return bool(user.get("pro")) and bool(user.get("subscription_verified_at")) and expiry is not None and expiry > utcnow()
 
 
 def subscription_plan(data: SubscriptionSync, pro: bool) -> str:
@@ -634,18 +608,41 @@ def pending_subscription_change(
     return pending_plan, pending_product_identifier, pending_activation_at
 
 
+def access_status(user: dict) -> dict:
+    pro = is_pro(user)
+    count = user.get("search_count", 0)
+    return {
+        "user_id": user["id"], "search_count": count,
+        "free_searches_remaining": max(0, FREE_SEARCH_LIMIT - count),
+        "searches_remaining": "unlimited" if pro else max(0, FREE_SEARCH_LIMIT - count),
+        "pro": pro, "subscription_type": user.get("subscription_type", "free") if pro else "free",
+        "pro_expires_at": serialize(user.get("pro_expires_at")) if pro else None,
+    }
+
+
+def search_limit_error(user: dict):
+    return HTTPException(status_code=403, detail={
+        "code": "SEARCH_LIMIT_REACHED", "message": "Your three free searches are used. Upgrade to Pro to continue.",
+        **access_status(user),
+    })
+
+
 async def consume_search_quota(user: dict) -> int:
-    """Atomically spend one device credit; Premium never spends free credits."""
+    """The conditional Mongo update allows exactly three free results across all sessions."""
     if is_pro(user):
         return user["search_count"]
-    quota = await device_quotas_collection.find_one_and_update(
-        {"_id": user["_quota_id"], "search_count": {"$lt": FREE_SEARCH_LIMIT}},
+    account = await users_collection.find_one_and_update(
+        {"id": user["id"], "search_count": {"$lt": FREE_SEARCH_LIMIT},
+         "deletion_status": {"$nin": ["pending", "deleting"]}},
         {"$inc": {"search_count": 1}, "$set": {"updated_at": utcnow()}},
         return_document=ReturnDocument.AFTER,
     )
-    if not quota:
-        raise HTTPException(status_code=403, detail="SEARCH_LIMIT_REACHED")
-    return quota["search_count"]
+    if not account:
+        current = await users_collection.find_one({"id": user["id"]})
+        if not current or account_deletion_blocks_access(current):
+            raise HTTPException(status_code=401, detail="Account unavailable")
+        raise search_limit_error(current)
+    return account["search_count"]
 
 
 def calculate_distance_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -656,28 +653,15 @@ def calculate_distance_miles(lat1: float, lon1: float, lat2: float, lon2: float)
 
 @auth_router.post("/anonymous")
 @api_router.post("/users")
-async def create_anonymous_user(_: UserCreate, device: dict = Depends(require_device)):
-    now = utcnow()
-    user_id = device["guest_user_id"]
-    user = {"id": user_id, "email": f"anon-{user_id}@anonymous.invalid", "is_anonymous": True, "auth_provider": "anonymous", "legacy_quota_migrated": True, "subscription_type": "free", "pro": False, "revenuecat_app_user_id": None, "created_at": now, "updated_at": now}
-    try:
-        await users_collection.update_one({"id": user_id}, {"$setOnInsert": user}, upsert=True)
-    except DuplicateKeyError:
-        pass  # A concurrent resume already created this guest.
-    return await issue_session(await users_collection.find_one({"id": user_id}), device)
+async def create_anonymous_user(_: UserCreate):
+    raise HTTPException(status_code=403, detail={"code": "ACCOUNT_REQUIRED", "message": "Register or log in to continue."})
 
 
 @auth_router.post("/register", status_code=201)
-async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), device: dict = Depends(require_device)):
+async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), device: Optional[dict] = Depends(optional_device)):
     email = str(data.email).strip().lower()
     if await users_collection.find_one({"email": email, "is_anonymous": False}):
         raise HTTPException(status_code=409, detail="Email already registered")
-    if credentials:
-        try:
-            await decode_credentials(credentials, device)  # Migrate old guest usage first.
-        except HTTPException as exc:
-            if exc.status_code != 401:
-                raise
     user_id = str(uuid.uuid4())
     raw_token, verification_token_hash, verification_expires = new_email_verification(user_id)
 
@@ -696,10 +680,9 @@ async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizat
         "email_verification_sent_at": now,
         "updated_at": now,
     }
-    # Guest favourites/history remain with the guest. New accounts own only
-    # their own data; creating one does not create another search allowance.
+    # New registered accounts receive their own three-search allowance.
     user = {
-        "id": user_id, **verification_fields, "legacy_quota_migrated": True,
+        "id": user_id, **verification_fields, "search_count": 0,
         "subscription_type": "free", "pro": False,
         "revenuecat_app_user_id": None, "created_at": now,
     }
@@ -718,16 +701,11 @@ async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizat
 
 
 @auth_router.post("/login")
-async def auth_login(data: AuthLogin, credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), device: dict = Depends(require_device)):
+async def auth_login(data: AuthLogin, credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), device: Optional[dict] = Depends(optional_device)):
     account = await users_collection.find_one({"email": str(data.email).strip().lower(), "is_anonymous": False})
     if not account or not account.get("password_hash") or not pwd_context.verify(data.password, account["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     account, deletion_cancelled = await restore_account_for_login(account)
-    if credentials:
-        try:
-            await decode_credentials(credentials, device)  # Migrate usage, never copy personal data.
-        except HTTPException:
-            pass
     if account.get("is_email_verified") is False:
         session = await issue_session(account, device)
         if deletion_cancelled:
@@ -933,7 +911,7 @@ async def resend_verification(data: EmailVerificationRequest):
 
 
 @auth_router.post("/refresh")
-async def auth_refresh(data: TokenRefreshRequest, device: dict = Depends(require_device)):
+async def auth_refresh(data: TokenRefreshRequest, device: Optional[dict] = Depends(optional_device)):
     try:
         payload = jwt.decode(data.refresh_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         if payload.get("typ") != "refresh" or not payload.get("sub") or not payload.get("sid"):
@@ -945,10 +923,13 @@ async def auth_refresh(data: TokenRefreshRequest, device: dict = Depends(require
         if session:
             await sessions_collection.update_many({"user_id": payload["sub"]}, {"$set": {"revoked_at": utcnow()}})
         raise HTTPException(status_code=401, detail="Refresh session is invalid")
-    session = await bind_session_device(session, device)
+    if device:
+        session = await bind_session_device(session, device)
     user = await users_collection.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    if user.get("is_anonymous"):
+        raise HTTPException(status_code=403, detail={"code": "ACCOUNT_REQUIRED", "message": "Register or log in to continue."})
     if account_deletion_blocks_access(user):
         raise HTTPException(status_code=401, detail="Account deletion requested; sign in again before the deadline to cancel")
     # Compare-and-swap makes refresh rotation single-use even if two requests race.
@@ -960,7 +941,7 @@ async def auth_refresh(data: TokenRefreshRequest, device: dict = Depends(require
     if not updated.modified_count:
         await sessions_collection.update_many({"user_id": user["id"]}, {"$set": {"revoked_at": utcnow()}})
         raise HTTPException(status_code=401, detail="Refresh session is invalid")
-    return {"access_token": create_access_token(user, payload["sid"]), "refresh_token": next_refresh_token, "token_type": "bearer", "user": safe_user(await quota_user(user, device["quota_id"]))}
+    return {"access_token": create_access_token(user, payload["sid"]), "refresh_token": next_refresh_token, "token_type": "bearer", "user": safe_user(await account_usage(user))}
 
 
 @auth_router.post("/logout")
@@ -1067,10 +1048,12 @@ async def upload_profile_picture(file: UploadFile = File(...), user: dict = Depe
 
 
 @api_router.get("/users/profile-picture/{image_id}")
-async def get_profile_picture(image_id: str):
+async def get_profile_picture(image_id: str, user: dict = Depends(require_auth)):
     if not ObjectId.is_valid(image_id):
         raise HTTPException(status_code=400, detail="Invalid image ID")
         
+    if user.get("profileImageId") != image_id:
+        raise HTTPException(status_code=404, detail="Profile picture not found")
     try:
         grid_out = await fs.open_download_stream(ObjectId(image_id))
     except gridfs.errors.NoFile:
@@ -1084,7 +1067,7 @@ async def get_profile_picture(image_id: str):
             yield chunk
             
     content_type = grid_out.metadata.get("contentType", "image/jpeg") if grid_out.metadata else "image/jpeg"
-    return StreamingResponse(read_stream(), media_type=content_type)
+    return StreamingResponse(read_stream(), media_type=content_type, headers={"Cache-Control": "private, no-store"})
 
 
 @api_router.delete("/users/profile-picture")
@@ -1109,8 +1092,9 @@ async def delete_profile_picture(user: dict = Depends(require_auth)):
 
 @api_router.post("/search")
 async def search_restaurants(search_req: SearchRequest, user: dict = Depends(require_auth)):
+    user = await verify_subscription(user)
     if not is_pro(user) and user["search_count"] >= FREE_SEARCH_LIMIT:
-        raise HTTPException(status_code=403, detail="SEARCH_LIMIT_REACHED")
+        raise search_limit_error(user)
     if not GOOGLE_MAPS_API_KEY:
         raise HTTPException(status_code=503, detail="Search service is not configured")
     try:
@@ -1136,12 +1120,12 @@ async def search_restaurants(search_req: SearchRequest, user: dict = Depends(req
     # Reserve only a completed search. This is atomic, so results beyond the free limit are never returned.
     search_count = await consume_search_quota(user)
     await search_history_collection.insert_one({"id": str(uuid.uuid4()), "user_id": user["id"], "dish_name": search_req.dish_name, "latitude": search_req.latitude, "longitude": search_req.longitude, "radius_miles": search_req.radius_miles, "results_count": len(within), "timestamp": utcnow()})
-    return {"results": within, "results_beyond_radius": beyond, "radius_miles": search_req.radius_miles, "message": "success", "search_count": search_count, "searches_remaining": "unlimited" if is_pro(user) else max(0, FREE_SEARCH_LIMIT - search_count)}
+    return {"results": within, "results_beyond_radius": beyond, "radius_miles": search_req.radius_miles, "message": "success", **access_status({**user, "search_count": search_count})}
 
 
 async def history_for(user: dict):
     history = await search_history_collection.find({"user_id": user["id"]}).sort("timestamp", -1).limit(20).to_list(20)
-    return {"history": serialize(history)}
+    return {"history": serialize(history), **access_status(user)}
 
 
 @api_router.get("/search-history/me")
@@ -1155,21 +1139,39 @@ async def get_search_history(user_id: str, user: dict = Depends(require_auth)):
     return await history_for(user)
 
 
+@api_router.delete("/search-history/me")
+async def clear_my_search_history(user: dict = Depends(require_auth)):
+    await search_history_collection.delete_many({"user_id": user["id"]})
+    return {"message": "Search history cleared", **access_status(user)}
+
+
+@api_router.delete("/search-history/me/{history_id}")
+async def delete_my_search_history(history_id: str, user: dict = Depends(require_auth)):
+    result = await search_history_collection.delete_one({"id": history_id, "user_id": user["id"]})
+    if not result.deleted_count:
+        raise HTTPException(status_code=404, detail="Search history not found")
+    return {"message": "Search history removed", **access_status(user)}
+
+
 @api_router.post("/favourites")
 async def add_favourite(favourite: FavoriteCreate, user: dict = Depends(require_auth)):
     item = {**favourite.model_dump(), "user_id": user["id"], "created_at": utcnow()}
-    result = await favourites_collection.update_one({"user_id": user["id"], "place_id": favourite.place_id}, {"$setOnInsert": item}, upsert=True)
-    if not result.upserted_id:
+    try:
+        result = await favourites_collection.update_one({"user_id": user["id"], "place_id": favourite.place_id}, {"$setOnInsert": item}, upsert=True)
+        inserted = bool(result.upserted_id)
+    except DuplicateKeyError:
+        inserted = False  # Concurrent saves resolve to the same account/place pair.
+    if not inserted:
         # A duplicate save is harmless. Returning success prevents stale local
         # favourites state from displaying a false error to the user.
         existing = await favourites_collection.find_one({"user_id": user["id"], "place_id": favourite.place_id})
-        return {"message": "Already in favourites", "favourite": serialize(existing), "already_saved": True}
-    return {"message": "Added to favourites", "favourite": serialize(item), "already_saved": False}
+        return {"message": "Already in favourites", "favourite": serialize(existing), "already_saved": True, **access_status(user)}
+    return {"message": "Added to favourites", "favourite": serialize(item), "already_saved": False, **access_status(user)}
 
 
 async def favourites_for(user: dict):
     favourites = await favourites_collection.find({"user_id": user["id"]}).sort("created_at", -1).to_list(100)
-    return {"favourites": serialize(favourites)}
+    return {"favourites": serialize(favourites), **access_status(user)}
 
 
 @api_router.get("/favourites/me")
@@ -1188,7 +1190,7 @@ async def remove_my_favourite(place_id: str, user: dict = Depends(require_auth))
     result = await favourites_collection.delete_one({"user_id": user["id"], "place_id": place_id})
     if not result.deleted_count:
         raise HTTPException(status_code=404, detail="Favourite not found")
-    return {"message": "Removed from favourites"}
+    return {"message": "Removed from favourites", **access_status(user)}
 
 
 @api_router.delete("/favourites/{user_id}/{place_id}")
@@ -1198,9 +1200,9 @@ async def remove_favourite(user_id: str, place_id: str, user: dict = Depends(req
 
 
 async def subscription_status(user: dict) -> dict:
-    """Return the locally persisted state. RevenueCat is intentionally frontend-only."""
+    """Return a server-verified subscription snapshot."""
     pro = is_pro(user)
-    record = await subscriptions_collection.find_one({"user_id": user["id"]}) if pro else None
+    record = await subscriptions_collection.find_one({"user_id": user["id"]})
     product_identifier = user.get("subscription_product_identifier") or (record or {}).get("product_identifier")
     product_plan_identifier = user.get("subscription_product_plan_identifier") or (record or {}).get("product_plan_identifier")
     plan = user.get("subscription_type", "free") if pro else "free"
@@ -1238,94 +1240,126 @@ async def subscription_status(user: dict) -> dict:
     will_renew = record.get("will_renew") if record else None
     pending_plan = record.get("pending_plan") if record else None
     pending_activation_at = record.get("pending_activation_at") if record else None
+    if pending_plan == plan or (pending_activation_at and pending_activation_at <= utcnow()):
+        pending_plan, pending_activation_at = None, None
     return {
         "subscription_type": plan,
         "pro": pro,
         "pro_expires_at": serialize(user.get("pro_expires_at")) if pro else None,
         "will_renew": will_renew if pro else None,
-        "subscription_status": record.get("subscription_status") if record and pro else None,
+        "subscription_status": record.get("subscription_status") if record else "free",
         "pending_plan": pending_plan if pro else None,
-        "pending_product_identifier": record.get("pending_product_identifier") if record and pro else None,
+        "pending_product_identifier": record.get("pending_product_identifier") if record and pro and pending_plan else None,
         "pending_activation_at": serialize(pending_activation_at) if pro else None,
         "subscription_price_amount": price_amount if pro else None,
         "subscription_price_currency": price_currency if pro else None,
         "subscription_price_display": price_display if pro else None,
-        "search_count": user.get("search_count", 0),
-        "searches_remaining": "unlimited" if pro else max(0, FREE_SEARCH_LIMIT - user.get("search_count", 0)),
+        **access_status(user),
     }
 
 
 @api_router.get("/subscriptions/status/me")
 async def get_my_subscription_status(user: dict = Depends(require_auth)):
-    return await subscription_status(user)
+    return await subscription_status(await verify_subscription(user))
 
 
 @api_router.get("/subscriptions/status/{user_id}")
 async def get_subscription_status(user_id: str, user: dict = Depends(require_auth)):
     assert_identity(user_id, user)
-    return await subscription_status(user)
+    return await subscription_status(await verify_subscription(user))
+
+
+def provider_date(value) -> Optional[datetime]:
+    return as_utc_naive(datetime.fromisoformat(value.replace("Z", "+00:00"))) if value else None
+
+
+async def verify_subscription(user: dict, required: bool = False) -> dict:
+    """Read RevenueCat using the JWT account ID; never trust SDK entitlement assertions.
+
+    Re-read for every search/status/sync so refunds and transfers cannot use a
+    locally cached grant. Provider outages fail closed without spending credits.
+    """
+    if not REVENUECAT_SECRET_API_KEY:
+        if required or user.get("pro"):
+            raise HTTPException(status_code=503, detail={"code": "SUBSCRIPTION_VERIFICATION_UNAVAILABLE", "message": "Subscription verification is not configured."})
+        return user
+    try:
+        async with httpx.AsyncClient(timeout=15) as http_client:
+            response = await http_client.get(
+                f"https://api.revenuecat.com/v1/subscribers/{quote(user['id'], safe='')}",
+                headers={"Authorization": f"Bearer {REVENUECAT_SECRET_API_KEY}"},
+            )
+            response.raise_for_status()
+            subscriber = response.json()["subscriber"]
+        entitlement = subscriber["entitlements"].get("dishfinder_pro")
+        product = entitlement.get("product_identifier") if entitlement else None
+        purchase = subscriber.get("subscriptions", {}).get(product, {})
+        expires = provider_date(entitlement.get("expires_date")) if entitlement else None
+        grace = provider_date(entitlement.get("grace_period_expires_date")) if entitlement else None
+        if expires and grace:
+            expires = max(expires, grace)
+        pro = bool(entitlement) and (expires is None or expires > utcnow())
+        pro = pro and not purchase.get("refunded_at")
+        pro = pro and (REVENUECAT_ALLOW_SANDBOX or purchase.get("is_sandbox") is False)
+        # An entitlement without a corresponding subscription cannot grant paid access.
+        pro = bool(pro and purchase and expires is not None)
+        plan = subscription_plan(SubscriptionSync(
+            entitlement_identifier="dishfinder_pro", active=pro, plan="monthly",
+            product_identifier=product, product_plan_identifier=purchase.get("product_plan_identifier"),
+        ), pro)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(status_code=503, detail={"code": "SUBSCRIPTION_VERIFICATION_UNAVAILABLE", "message": "Unable to verify subscription. Please try again."})
+    now = utcnow()
+    fields = {
+        "pro": pro, "subscription_type": plan, "pro_expires_at": expires,
+        "subscription_verified_at": now, "revenuecat_app_user_id": user["id"],
+        "subscription_product_identifier": product,
+        "subscription_product_plan_identifier": purchase.get("product_plan_identifier"),
+        "updated_at": now,
+    }
+    record = {
+        "user_id": user["id"], **fields, "product_identifier": product,
+        "entitlement_identifier": "dishfinder_pro",
+        "active_product_identifiers": [product] if pro else [],
+        "product_plan_identifier": purchase.get("product_plan_identifier"),
+        "will_renew": bool(pro and not purchase.get("unsubscribe_detected_at")),
+        "store": purchase.get("store"), "ownership_type": purchase.get("ownership_type"),
+        "period_type": purchase.get("period_type"),
+        "subscription_status": ("cancelled" if purchase.get("unsubscribe_detected_at") else "active") if pro else "expired" if entitlement else "free",
+        "last_synced_at": now,
+    }
+    try:
+        await subscriptions_collection.update_one({"user_id": user["id"]}, {"$set": record, "$setOnInsert": {"created_at": now}}, upsert=True)
+    except DuplicateKeyError:
+        # Concurrent first verifications can race on the unique user_id index.
+        await subscriptions_collection.update_one({"user_id": user["id"]}, {"$set": record})
+    await users_collection.update_one({"id": user["id"]}, {"$set": fields})
+    return {**user, **fields}
 
 
 @api_router.post("/subscriptions/sync")
 async def sync_subscription(data: SubscriptionSync, user: dict = Depends(require_registered_account)):
-    """Persist RevenueCat SDK state for the signed-in account without any RevenueCat server API/webhook."""
-    expires_at = as_utc_naive(data.expires_at)
-    pending_activation_at = as_utc_naive(data.pending_activation_at)
-    pro = data.active and (expires_at is None or expires_at > utcnow())
-    plan = subscription_plan(data, pro)
-    existing_record = await subscriptions_collection.find_one({"user_id": user["id"]})
-    pending_plan, pending_product_identifier, pending_activation_at = pending_subscription_change(
-        data,
-        pro,
-        plan,
-        pending_activation_at,
-        existing_record,
+    """Legacy SDK payload remains accepted; only RevenueCat's server response grants access."""
+    user = await verify_subscription(user, required=True)
+    # Preserve SDK display metadata only. None of these fields grants access.
+    existing = await subscriptions_collection.find_one({"user_id": user["id"]})
+    pending_plan, pending_product, pending_at = pending_subscription_change(
+        data, is_pro(user), user["subscription_type"], as_utc_naive(data.pending_activation_at), existing,
     )
-    synced_at = utcnow()
-    record = {
-        "user_id": user["id"],
-        "revenuecat_app_user_id": user["id"],
-        "entitlement_identifier": data.entitlement_identifier,
-        "pro": pro,
-        "subscription_type": plan,
-        "pro_expires_at": expires_at if pro else None,
-        "product_identifier": data.product_identifier,
-        "product_plan_identifier": data.product_plan_identifier,
-        "active_product_identifiers": data.active_product_identifiers,
-        "price_amount": data.price_amount if pro else None,
-        "price_currency": data.price_currency.upper() if pro and data.price_currency else None,
-        "price_display": data.price_display if pro else None,
-        "will_renew": data.will_renew,
-        "store": data.store,
-        "ownership_type": data.ownership_type,
-        "period_type": data.period_type,
-        "subscription_status": data.subscription_status,
-        "pending_plan": pending_plan,
-        "pending_product_identifier": pending_product_identifier,
-        "pending_activation_at": pending_activation_at,
-        "last_synced_at": synced_at,
+    metadata = {
+        "price_amount": data.price_amount, "price_currency": data.price_currency.upper() if data.price_currency else None,
+        "price_display": data.price_display, "pending_plan": pending_plan,
+        "pending_product_identifier": pending_product, "pending_activation_at": pending_at,
     }
-    await users_collection.update_one(
-        {"id": user["id"]},
-        {"$set": {
-            "revenuecat_app_user_id": user["id"],
-            "pro": pro,
-            "subscription_type": plan,
-            "pro_expires_at": record["pro_expires_at"],
-            "subscription_product_identifier": data.product_identifier,
-            "subscription_product_plan_identifier": data.product_plan_identifier,
-            "subscription_price_amount": record["price_amount"],
-            "subscription_price_currency": record["price_currency"],
-            "subscription_price_display": record["price_display"],
-            "updated_at": synced_at,
-        }},
-    )
-    await subscriptions_collection.update_one(
-        {"user_id": user["id"]},
-        {"$set": record, "$setOnInsert": {"created_at": synced_at}},
-        upsert=True,
-    )
-    return await subscription_status(await quota_user(await users_collection.find_one({"id": user["id"]}), user["_quota_id"]))
+    await subscriptions_collection.update_one({"user_id": user["id"]}, {"$set": metadata})
+    # Older SDK sync versions mirrored display prices onto users; retire those
+    # fields so the subscription record is the single source of display prices.
+    await users_collection.update_one({"id": user["id"]}, {"$unset": {
+        "subscription_price_amount": "", "subscription_price_currency": "", "subscription_price_display": "",
+    }})
+    for field in ("subscription_price_amount", "subscription_price_currency", "subscription_price_display"):
+        user.pop(field, None)
+    return await subscription_status(user)
 
 
 @api_router.get("/health")

@@ -165,7 +165,7 @@ def render_legal_page(title: str, sections: str) -> str:
         <header>
           <p class="brand">DishFinder · App Store</p>
           <h1>{safe_title}</h1>
-          <p class="updated">Last updated: <time datetime="2026-12-07">December 7, 2026</time></p>
+          <p class="updated">Last updated: <time datetime="2026-12-08">December 8, 2026</time></p>
           <nav aria-label="Legal policies">
             <a href="./terms-of-use">Terms of Use (EULA)</a>
             <a href="./privacy-policy">Privacy Policy</a>
@@ -186,12 +186,12 @@ TERMS_OF_USE_HTML = render_legal_page("Terms of Use (EULA)", """
           </section>
           <section>
             <h2>2. Using DishFinder</h2>
-            <p>DishFinder helps you discover nearby restaurants and save favourites. Use the service lawfully for personal, non-commercial purposes. You are responsible for keeping your account credentials secure. Restaurant information comes from third-party services and may be incomplete or out of date.</p>
+            <p>DishFinder helps you discover nearby restaurants and save favourites. You must create an account or log in to access app features, and verify your email address when required. Guest access is no longer available. Public policy pages remain available without signing in. Use the service lawfully for personal, non-commercial purposes. You are responsible for keeping your account credentials secure. Restaurant information comes from third-party services and may be incomplete or out of date.</p>
           </section>
           <section>
             <h2>3. Subscription plans and benefits</h2>
             <p>DishFinder Pro provides unlimited restaurant searches while your subscription is active. Monthly plans have a one-month billing period; annual plans have a one-year billing period. A registered DishFinder account is required to use paid subscription access.</p>
-            <p>The free allowance is three searches, shared across guest sessions and accounts used on the same device. The purchase screen shows the available plan, benefits, billing period, and price in the currency provided by the App Store before you confirm a purchase.</p>
+            <p>Each newly registered account receives exactly three free restaurant searches. After those searches are used, an active Pro subscription is required to continue searching. The search count is stored with your account on our servers and persists across sessions, devices, sign-outs, and reinstalls. Searches made while Pro is active do not use free searches. The purchase screen shows the available plan, benefits, billing period, and price in the currency provided by the App Store before you confirm a purchase.</p>
           </section>
           <section>
             <h2>4. Payment and automatic renewal</h2>
@@ -214,7 +214,7 @@ TERMS_OF_USE_HTML = render_legal_page("Terms of Use (EULA)", """
             <p>You can request deletion of your registered DishFinder account using the account-deletion option and confirm the request with your current password. The standard deletion request has a <strong>15-day grace period</strong> starting when we accept your request. We sign you out on all devices and retain your account data during this period so you can change your mind.</p>
             <p>To cancel the request, sign in again with your email address and password before the deletion deadline shown when you make the request. This restores your account and preserves your data; any email-verification requirements still apply. At or after the deadline, the request cannot be cancelled and the account cannot be restored. Signing out, uninstalling the app, or simply being inactive does not start an account-deletion request.</p>
             <p>If you do not sign in before the deadline, we automatically process permanent deletion of your account, favourites, search history, profile picture, sign-in sessions, and subscription records held in DishFinder's account database. Temporary service outages may delay completion, but do not extend the recovery period. You may also choose immediate deletion, which has no grace period and cannot be cancelled.</p>
-            <p>Device installation credentials, guest data, and device search-allowance records remain separate from your registered account. Deleting an account does not reset the device's free search allowance. Our <a href="./privacy-policy">Privacy Policy</a> explains retained information and how to make additional privacy requests.</p>
+            <p>Legacy device installation credentials, guest data, and device search-allowance records remain separate from your registered account. They do not grant access to app features or determine the account search allowance. Our <a href="./privacy-policy">Privacy Policy</a> explains retained information and how to make additional privacy requests.</p>
             <p>Account deletion does not cancel an App Store subscription, stop Apple billing, or automatically provide a refund. Cancel your subscription separately in your Apple Account subscription settings to stop future renewals. Account access, including paid access through that account, is unavailable while deletion is pending and after permanent deletion.</p>
           </section>
           <section>
@@ -232,22 +232,22 @@ TERMS_OF_USE_HTML = render_legal_page("Terms of Use (EULA)", """
 PRIVACY_POLICY_HTML = render_legal_page("Privacy Policy", """
           <section>
             <h2>1. About this policy</h2>
-            <p>This policy describes how DishFinder handles personal information when you use the DishFinder iOS app distributed through the Apple App Store, create an account, search for restaurants, or use an App Store subscription. For privacy questions and requests, contact <a href="mailto:support@dishfinder.online">support@dishfinder.online</a>.</p>
+            <p>This policy describes how DishFinder handles personal information when you use the DishFinder iOS app distributed through the Apple App Store, create an account, search for restaurants, or use an App Store subscription. An account and sign-in are required to access app features. For privacy questions and requests, contact <a href="mailto:support@dishfinder.online">support@dishfinder.online</a>.</p>
           </section>
           <section>
             <h2>2. Information we collect</h2>
             <ul>
               <li><strong>Account information:</strong> your email address, account identifier, verification status, a hashed password, and a profile picture if you upload one. If you request account deletion, we also record the request time, deletion deadline, and processing status.</li>
-              <li><strong>Guest and device information:</strong> installation identifiers, device credentials, session records, and search counts used to maintain guest access, secure sign-in, and apply the free search allowance.</li>
-              <li><strong>Search and location information:</strong> the dish you search for, the latitude and longitude sent with your search, search radius, time, and result count. Search coordinates can reveal your precise location. These details are stored in your search history.</li>
-              <li><strong>Saved content:</strong> favourite restaurants and their names, addresses, coordinates, and ratings.</li>
+              <li><strong>Session and usage information:</strong> sign-in session records and the free search count associated with your account in MongoDB. Legacy clients may also supply installation identifiers and device credentials; device counts do not control the account allowance.</li>
+              <li><strong>Search and location information:</strong> the dish you search for, the latitude and longitude sent with your search, search radius, time, and result count. Search coordinates can reveal your precise location. These details are stored in your search history under your authenticated account identifier.</li>
+              <li><strong>Saved content:</strong> favourite restaurants and their names, addresses, coordinates, and ratings, stored under your authenticated account identifier.</li>
               <li><strong>Subscription information:</strong> your account and RevenueCat identifiers, selected plan and product identifiers, access status, price and currency when supplied, expiration and renewal information, store, and pending plan changes. Payment card details are handled by Apple for App Store purchases and are not collected by the DishFinder backend.</li>
               <li><strong>Support information:</strong> information you choose to send when contacting us.</li>
             </ul>
           </section>
           <section>
             <h2>3. How information is used</h2>
-            <p>We use this information to create and secure accounts, send verification emails, find nearby restaurants, save favourites and search history, maintain subscription access, enforce search allowances, prevent misuse, process account-deletion requests, and respond to support requests.</p>
+            <p>We use this information to create and secure accounts, send verification emails, find nearby restaurants, save favourites and search history, verify subscription entitlements with RevenueCat on our servers, enforce the three free searches per registered account followed by an active Pro subscription for further searching, prevent misuse, process account-deletion requests, and respond to support requests.</p>
             <p>Location sent with a search is used to find nearby results and calculate distances. You can control the app's location permission in your device settings; restricting access may limit location-based features.</p>
           </section>
           <section>
@@ -264,10 +264,10 @@ PRIVACY_POLICY_HTML = render_legal_page("Privacy Policy", """
           </section>
           <section>
             <h2>5. Retention and security</h2>
-            <p>Account data, saved content, search history, device usage records, and subscription records are stored to support the functions described above. Search history is not automatically erased when it falls outside the most recent entries displayed in the app. Signing out, uninstalling the app, or cancelling a subscription does not automatically erase backend records.</p>
+            <p>Account data, saved content, search history, account search counts, legacy device records, and subscription records are stored to support the functions described above. Search history is not automatically erased when it falls outside the most recent entries displayed in the app. Signing out, uninstalling the app, or cancelling a subscription does not automatically erase backend records.</p>
             <p>When you confirm a standard account-deletion request with your current password, we sign you out on all devices and retain your registered account and its data for a <strong>15-day grace period</strong> from the time the request is accepted. Sign in again with your email address and password before the displayed deletion deadline to cancel the request and preserve your data. Simply refreshing a session does not cancel deletion. At or after the deadline, the account cannot be restored.</p>
             <p>If you do not sign in before the deadline, we automatically process permanent deletion of your account information, deletion-request details, favourites, search history, profile picture, sign-in sessions, and subscription records held in DishFinder's account database. If you choose immediate deletion, there is no grace period and the request cannot be cancelled. Temporary service outages may delay completion; account access remains blocked and the recovery deadline does not change.</p>
-            <p>Account deletion does not remove device installation credentials, device search counts, or separately held guest data. These support guest access, security, and the free search allowance shared by accounts on the same installation. Deleting a registered account does not reset that allowance. Contact us about requests concerning this information.</p>
+            <p>Account deletion does not remove device installation credentials, device search counts, or separately held guest data. These legacy records no longer provide guest access or determine the account search allowance. Contact us about requests concerning this information.</p>
             <p>The automated account-deletion process does not erase support correspondence or records held separately by service providers, such as App Store purchase records. Providers handle their records under their own policies. Separate records may need to be retained where required by law or for security, fraud prevention, or resolving disputes; their retention depends on their purpose and applicable obligations. Contact us for information or additional deletion requests concerning these records.</p>
             <p>Passwords are stored as hashes, and account access uses authentication controls. No storage or transmission method can guarantee complete security.</p>
           </section>
