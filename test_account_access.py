@@ -78,7 +78,7 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refresh.json()['user']['free_searches_remaining'], 0)
         device = await self.http.post('/api/auth/device', json={'platform': 'ios'})
         login = await self.http.post('/api/auth/login', headers={'X-Device-Token': device.json()['device_token']}, json={'email': self.user['email'], 'password': self.password})
-        result = await self.search_request({'Authorization': 'Bearer ' + login.json()['access_token']})
+        result = await self.search_request({'Authorization': 'Bearer ' + login.json()['access_token'], 'X-Device-Token': device.json()['device_token']})
         self.assertEqual(result.status_code, 403)
         # A second account on the same installation still owns three credits.
         tokens = await server.issue_session(self.other)
@@ -270,8 +270,153 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_separate_device_sessions_share_one_account_budget(self):
         self.mock_provider()
-        second = await server.issue_session(self.user, {'_id': 'different-device'})
-        other_headers = {'Authorization': 'Bearer ' + second['access_token']}
+        second, other_headers = await self.enroll_and_login()
         replies = await asyncio.gather(*(self.search_request(other_headers if i % 2 else self.headers) for i in range(8)))
         self.assertEqual(sum(r.status_code == 200 for r in replies), 3)
         self.assertEqual(self.database.users.find_one({'id': 'account-1'})['search_count'], 3)
+
+    async def enroll_and_login(self, platform='ios', **payload):
+        enrollment = await self.http.post('/api/auth/device', json={'platform': platform, **payload})
+        self.assertEqual(enrollment.status_code, 200, enrollment.text)
+        device_token = enrollment.json()['device_token']
+        login = await self.http.post('/api/auth/login', headers={'X-Device-Token': device_token},
+                                     json={'email': self.user['email'], 'password': self.password})
+        self.assertEqual(login.status_code, 200, login.text)
+        return login.json(), {'Authorization': 'Bearer ' + login.json()['access_token'], 'X-Device-Token': device_token}
+
+    async def test_real_device_logins_and_logout_are_independent(self):
+        first, a = await self.enroll_and_login()
+        second, b = await self.enroll_and_login('android', android_id='0123456789abcdef')
+        self.assertNotEqual(jwt.get_unverified_claims(first['access_token'])['sid'], jwt.get_unverified_claims(second['access_token'])['sid'])
+        for headers in (a, b):
+            self.assertEqual((await self.http.get('/api/auth/me', headers=headers)).status_code, 200)
+        self.assertEqual((await self.http.post('/api/auth/logout', headers=a)).status_code, 200)
+        self.assertEqual((await self.http.get('/api/auth/me', headers=a)).status_code, 401)
+        self.assertEqual((await self.http.get('/api/auth/me', headers=b)).status_code, 200)
+        rotated = await self.http.post('/api/auth/refresh', headers={'X-Device-Token': b['X-Device-Token']}, json={'refresh_token': second['refresh_token']})
+        self.assertEqual(rotated.status_code, 200)
+        replay = await self.http.post('/api/auth/refresh', headers={'X-Device-Token': a['X-Device-Token']}, json={'refresh_token': first['refresh_token']})
+        self.assertEqual(replay.status_code, 401)
+        self.assertEqual((await self.http.get('/api/auth/me', headers=b)).status_code, 200)
+
+    async def test_actual_devices_share_last_credit_concurrently(self):
+        _, a = await self.enroll_and_login()
+        _, b = await self.enroll_and_login()
+        self.mock_provider()
+        self.database.users.update_one({'id': self.user['id']}, {'$set': {'search_count': 2}})
+        replies = await asyncio.gather(*(self.search_request(a if i % 2 else b) for i in range(8)))
+        self.assertEqual(sum(r.status_code == 200 for r in replies), 1)
+        self.assertEqual(sum(r.status_code == 403 for r in replies), 7)
+        for headers in (a, b):
+            for path in ('/api/auth/me', '/api/users/me', '/api/subscriptions/status/me'):
+                status = await self.http.get(path, headers=headers)
+                self.assertEqual(status.status_code, 200, status.text)
+                self.assertEqual(status.json()['search_count'], 3)
+                self.assertEqual(status.json()['free_searches_remaining'], 0)
+
+    async def test_stale_credential_reenrollment_and_login_preserve_quota(self):
+        tokens, old = await self.enroll_and_login()
+        self.database.users.update_one({'id': self.user['id']}, {'$set': {'search_count': 2}})
+        self.database.devices.delete_one({'_id': server.token_hash(old['X-Device-Token'])})
+        for path, body in (('/api/auth/device', {'platform': 'ios'}), ('/api/auth/login', {'email': self.user['email'], 'password': self.password})):
+            result = await self.http.post(path, headers={'X-Device-Token': old['X-Device-Token']}, json=body)
+            self.assertEqual(result.status_code, 401)
+            self.assertEqual(result.json()['detail'], {'code': 'DEVICE_CREDENTIAL_INVALID', 'message': 'Invalid device credential'})
+        fresh, headers = await self.enroll_and_login()
+        self.assertEqual(fresh['user']['search_count'], 2)
+        self.assertEqual(fresh['user']['free_searches_remaining'], 1)
+        # A new enrollment cannot move the old session or its refresh token.
+        moved = {**headers, 'Authorization': old['Authorization']}
+        self.assertEqual((await self.http.get('/api/auth/me', headers=moved)).json()['detail']['code'], 'DEVICE_SESSION_MISMATCH')
+        result = await self.http.post('/api/auth/refresh', headers={'X-Device-Token': headers['X-Device-Token']}, json={'refresh_token': tokens['refresh_token']})
+        self.assertEqual(result.json()['detail']['code'], 'DEVICE_SESSION_MISMATCH')
+        self.assertEqual((await self.http.get('/api/auth/me', headers=headers)).status_code, 200)
+
+    async def test_device_bound_sessions_require_matching_header_on_all_paths(self):
+        tokens, a = await self.enroll_and_login()
+        _, b = await self.enroll_and_login()
+        for path in ('/api/auth/me', '/api/users/me', '/api/favourites/me', '/api/search-history/me', '/api/subscriptions/status/me'):
+            for header, code in (({'Authorization': a['Authorization']}, 'DEVICE_CREDENTIAL_REQUIRED'), ({**a, 'X-Device-Token': b['X-Device-Token']}, 'DEVICE_SESSION_MISMATCH')):
+                response = await self.http.get(path, headers=header)
+                self.assertEqual(response.status_code, 401, (path, response.text))
+                self.assertEqual(response.json()['detail']['code'], code)
+        mismatch = {**a, 'X-Device-Token': b['X-Device-Token']}
+        self.assertEqual((await self.search_request(mismatch)).status_code, 401)
+        self.assertEqual((await self.http.post('/api/auth/logout', headers=mismatch)).status_code, 401)
+        self.assertEqual((await self.http.post('/api/auth/refresh', json={'refresh_token': tokens['refresh_token']})).json()['detail']['code'], 'DEVICE_CREDENTIAL_REQUIRED')
+        self.assertEqual((await self.http.get('/api/auth/me', headers=a)).status_code, 200)
+
+    async def test_invalid_device_shapes_are_not_silently_enrolled(self):
+        before = self.database.devices.count_documents({})
+        for token in ('', 'short', 'x' * 201, 'stale-' * 8):
+            result = await self.http.post('/api/auth/device', headers={'X-Device-Token': token}, json={'platform': 'ios'})
+            self.assertEqual(result.status_code, 401)
+            self.assertEqual(result.json()['detail']['code'], 'DEVICE_CREDENTIAL_INVALID')
+        self.assertEqual(self.database.devices.count_documents({}), before)
+        with self.assertRaises(HTTPException) as error:
+            await server.require_device(None)
+        self.assertEqual(error.exception.detail['code'], 'DEVICE_CREDENTIAL_REQUIRED')
+
+    async def test_valid_device_wrong_password_unverified_and_account_isolation(self):
+        _, headers = await self.enroll_and_login()
+        device = {'X-Device-Token': headers['X-Device-Token']}
+        wrong = await self.http.post('/api/auth/login', headers=device, json={'email': self.user['email'], 'password': 'wrong-password'})
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual((await self.http.get('/api/users/account-2', headers=headers)).status_code, 403)
+        self.database.users.update_one({'id': self.user['id']}, {'$set': {'is_email_verified': False}})
+        login = await self.http.post('/api/auth/login', headers=device, json={'email': self.user['email'], 'password': self.password})
+        self.assertEqual(login.status_code, 403)
+        self.assertEqual(login.json()['code'], 'EMAIL_NOT_VERIFIED')
+        response = await self.search_request({**device, 'Authorization': 'Bearer ' + login.json()['access_token']})
+        self.assertEqual(response.json()['detail']['code'], 'EMAIL_NOT_VERIFIED')
+
+    async def test_legacy_shared_device_usage_is_not_assigned_or_reset(self):
+        self.database.users.update_one({'id': self.user['id']}, {'$unset': {'account_quota_version': '', 'search_count': ''}, '$set': {'legacy_quota_id': 'shared'}})
+        self.database.users.update_one({'id': self.other['id']}, {'$set': {'legacy_quota_id': 'shared'}})
+        self.database.device_quotas.insert_one({'_id': 'shared', 'search_count': 3})
+        self.database.search_history.insert_many([{'user_id': self.user['id'], 'id': str(i)} for i in range(2)])
+        tokens, headers = await self.enroll_and_login()
+        self.assertEqual(tokens['user']['search_count'], 2)
+        self.assertTrue(tokens['user']['quota_migration_review_required'])
+        response = await self.search_request(headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['detail']['code'], 'ACCOUNT_QUOTA_MIGRATION_REQUIRED')
+        # More installations cannot clear the persisted review flag or usage.
+        again, _ = await self.enroll_and_login()
+        self.assertTrue(again['user']['quota_migration_review_required'])
+        self.assertEqual(again['user']['search_count'], 2)
+        other = await server.account_usage(self.database.users.find_one({'id': self.other['id']}))
+        self.assertEqual(other['search_count'], 0)
+        self.assertTrue(other['quota_migration_review_required'])
+
+    async def test_legacy_account_and_history_usage_use_maximum_not_sum(self):
+        self.database.users.update_one({'id': self.user['id']}, {'$unset': {'account_quota_version': ''}, '$set': {'search_count': 2, 'legacy_quota_migrated': True}})
+        self.database.search_history.insert_many([{'user_id': self.user['id'], 'id': str(i)} for i in range(3)])
+        migrated = await server.account_usage(self.database.users.find_one({'id': self.user['id']}))
+        self.assertEqual(migrated['search_count'], 3)
+        self.assertFalse(migrated['quota_migration_review_required'])
+        self.assertEqual((await self.search_request()).status_code, 403)
+
+    async def test_refresh_replay_only_revokes_affected_device_session(self):
+        first, a = await self.enroll_and_login()
+        _, b = await self.enroll_and_login()
+        request = {'refresh_token': first['refresh_token']}
+        device = {'X-Device-Token': a['X-Device-Token']}
+        rotated = await self.http.post('/api/auth/refresh', headers=device, json=request)
+        self.assertEqual(rotated.status_code, 200)
+        self.assertNotEqual(rotated.json()['refresh_token'], first['refresh_token'])
+        self.assertEqual((await self.http.post('/api/auth/refresh', headers=device, json=request)).status_code, 401)
+        self.assertEqual((await self.http.get('/api/auth/me', headers=a)).status_code, 401)
+        self.assertEqual((await self.http.get('/api/auth/me', headers=b)).status_code, 200)
+
+    async def test_legacy_null_binding_is_claimed_once_and_cannot_move(self):
+        sid = jwt.get_unverified_claims(self.tokens['access_token'])['sid']
+        self.database.sessions.update_one({'id': sid}, {'$set': {'device_id': None}})
+        first = await self.http.post('/api/auth/device', json={'platform': 'ios'})
+        second = await self.http.post('/api/auth/device', json={'platform': 'ios'})
+        a = {**self.headers, 'X-Device-Token': first.json()['device_token']}
+        b = {**self.headers, 'X-Device-Token': second.json()['device_token']}
+        replies = await asyncio.gather(self.http.get('/api/auth/me', headers=a), self.http.get('/api/auth/me', headers=b))
+        self.assertEqual(sorted(r.status_code for r in replies), [200, 401])
+        self.assertEqual((await self.http.get('/api/auth/me', headers=self.headers)).json()['detail']['code'], 'DEVICE_CREDENTIAL_REQUIRED')
+        self.assertEqual(self.database.sessions.find_one({'id': sid})['device_id'], server.token_hash(first.json()['device_token']))

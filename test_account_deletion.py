@@ -106,7 +106,7 @@ class AccountDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.tokens = await server.issue_session(self.user, self.device)
         self.second_tokens = await server.issue_session(self.user, self.device)
         await server.issue_session({**self.user, "id": "user-2"}, self.device)
-        self.headers = {"Authorization": f"Bearer {self.tokens['access_token']}"}
+        self.headers = {"Authorization": f"Bearer {self.tokens['access_token']}", "X-Device-Token": self.device_token}
 
     async def request_deletion(self, days, **overrides):
         return await self.http.post("/api/auth/delete-account", headers=self.headers,
@@ -147,7 +147,7 @@ class AccountDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.favourites.count_documents({"user_id": "user-1"}), 1)
         self.assertEqual(self.database.sessions.count_documents({"user_id": "user-1", "revoked_at": None}), 0)
         for tokens in (self.tokens, self.second_tokens):
-            result = await self.http.get("/api/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+            result = await self.http.get("/api/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}", "X-Device-Token": self.device_token})
             self.assertEqual(result.status_code, 401)
         refresh = await self.http.post("/api/auth/refresh", headers={"X-Device-Token": self.device_token},
                                        json={"refresh_token": self.tokens["refresh_token"]})
@@ -178,7 +178,7 @@ class AccountDeletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_cannot_delete_and_unverified_account_can_delete(self):
         guest = self.database.users.find_one({"id": "guest-1"})
         tokens = await server.issue_session(guest, self.device)
-        response = await self.http.post("/api/auth/delete-account", headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        response = await self.http.post("/api/auth/delete-account", headers={"Authorization": f"Bearer {tokens['access_token']}", "X-Device-Token": self.device_token},
                                         json={"password": self.password, "grace_period_days": 0})
         self.assertEqual(response.status_code, 403)
         self.database.users.update_one({"id": "user-1"}, {"$set": {"is_email_verified": False}})

@@ -94,7 +94,7 @@ class UserCreate(BaseModel):
 class DeviceRegistration(BaseModel):
     platform: Literal["android", "ios", "web"]
     android_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{16}$")
-    # The legacy local counter may raise usage during migration, never lower it.
+    # Compatibility metadata only; never used to grant or reset account credits.
     legacy_search_count: int = Field(default=0, ge=0, le=FREE_SEARCH_LIMIT)
 
 
@@ -203,6 +203,7 @@ def safe_user(user: dict) -> dict:
     result = serialize(user)
     for private_field in (
         "_quota_id",
+        "account_quota_version",
         "legacy_quota_migrated",
         "legacy_quota_id",
         "password_hash",
@@ -383,43 +384,67 @@ def create_refresh_token(user: dict, session_id: str) -> str:
 
 
 async def account_usage(user: dict) -> dict:
-    """Initialize legacy accounts once; device counters never affect account usage."""
-    if "search_count" not in user:
-        count = min(FREE_SEARCH_LIMIT, await search_history_collection.count_documents({"user_id": user["id"]}))
+    """Migrate only attributable usage; ambiguous device budgets require review."""
+    if not user.get("account_quota_version") or "search_count" not in user:
+        history_count = min(FREE_SEARCH_LIMIT, await search_history_collection.count_documents({"user_id": user["id"]}))
+        legacy_session = await sessions_collection.find_one({"user_id": user["id"], "quota_id": {"$exists": True}})
+        device_era = bool(user.get("legacy_quota_migrated") or user.get("legacy_quota_id") or legacy_session)
+        # Existing account-era counters are authoritative. Old device-era
+        # counters can predate searches, so preserve the attributable history floor.
+        count = user.get("search_count", history_count)
+        if device_era:
+            count = max(count, history_count)
+        review = device_era and count < FREE_SEARCH_LIMIT
         await users_collection.update_one(
-            {"id": user["id"], "search_count": {"$exists": False}},
-            {"$set": {"search_count": count}},
+            {"id": user["id"], "$or": [{"account_quota_version": {"$exists": False}}, {"search_count": {"$exists": False}}]},
+            {"$max": {"search_count": count}, "$set": {
+                "account_quota_version": 1, "quota_migration_review_required": review,
+            }},
         )
         user = await users_collection.find_one({"id": user["id"]})
+        if not user or account_deletion_blocks_access(user):
+            raise HTTPException(status_code=401, detail="Account unavailable")
     return user
 
 
+def device_error(code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=401, detail={"code": code, "message": message})
+
+
 async def optional_device(x_device_token: Optional[str] = Header(default=None)) -> Optional[dict]:
-    return await require_device(x_device_token) if x_device_token else None
+    return await require_device(x_device_token) if x_device_token is not None else None
 
 
 async def require_device(x_device_token: Optional[str] = Header(default=None)) -> dict:
-    if not x_device_token or not 32 <= len(x_device_token) <= 200:
-        raise HTTPException(status_code=401, detail="Device registration required")
+    if x_device_token is None:
+        raise device_error("DEVICE_CREDENTIAL_REQUIRED", "Device registration required")
+    if not 32 <= len(x_device_token) <= 200:
+        raise device_error("DEVICE_CREDENTIAL_INVALID", "Invalid device credential")
     device = await devices_collection.find_one({"_id": token_hash(x_device_token)})
     if not device:
-        raise HTTPException(status_code=401, detail="Invalid device credential")
+        raise device_error("DEVICE_CREDENTIAL_INVALID", "Invalid device credential")
     return device
 
 
-async def bind_session_device(session: dict, device: dict) -> dict:
-    """Preserve optional legacy refresh-session device binding."""
-    if session.get("device_id") and session["device_id"] != device["_id"]:
-        raise HTTPException(status_code=401, detail="Session belongs to another device")
-    if not session.get("device_id"):
+async def bind_session_device(session: dict, device: Optional[dict]) -> dict:
+    """Independent sessions may use different devices; one session cannot move."""
+    if session.get("device_id"):
+        if device is None:
+            raise device_error("DEVICE_CREDENTIAL_REQUIRED", "Device registration required")
+        if session["device_id"] != device["_id"]:
+            raise device_error("DEVICE_SESSION_MISMATCH", "Session belongs to another device; sign in again")
+    elif device is not None:
         bound = await sessions_collection.find_one_and_update(
-            {"id": session["id"], "device_id": {"$exists": False}},
+            {"id": session["id"], "revoked_at": None,
+             "$or": [{"device_id": {"$exists": False}}, {"device_id": None}]},
             {"$set": {"device_id": device["_id"]}},
             return_document=ReturnDocument.AFTER,
         )
         session = bound or await sessions_collection.find_one({"id": session["id"]})
+        if not session or session.get("revoked_at"):
+            raise HTTPException(status_code=401, detail="Session has ended")
         if session.get("device_id") != device["_id"]:
-            raise HTTPException(status_code=401, detail="Session belongs to another device")
+            raise device_error("DEVICE_SESSION_MISMATCH", "Session belongs to another device; sign in again")
     return session
 
 
@@ -428,7 +453,7 @@ async def register_device(
     data: DeviceRegistration,
     x_device_token: Optional[str] = Header(default=None),
 ):
-    if x_device_token:
+    if x_device_token is not None:
         device = await require_device(x_device_token)
         raw_token = x_device_token
     else:
@@ -437,7 +462,7 @@ async def register_device(
         raw_token = secrets.token_urlsafe(32)
         device_id = token_hash(raw_token)
         quota_id = token_hash(f"android:{data.android_id.lower()}") if data.platform == "android" else device_id
-        # Mongo's _id uniqueness makes concurrent enrollments share one budget.
+        # Retain legacy installation metadata; account quotas are enforced on users.
         try:
             await device_quotas_collection.update_one(
                 {"_id": quota_id},
@@ -481,6 +506,7 @@ async def decode_credentials(credentials: Optional[HTTPAuthorizationCredentials]
     session = await sessions_collection.find_one({"id": payload["sid"], "user_id": payload["sub"], "revoked_at": None})
     if not session:
         raise HTTPException(status_code=401, detail="Session has ended")
+    session = await bind_session_device(session, device)
     user = await users_collection.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
@@ -495,7 +521,7 @@ async def decode_credentials(credentials: Optional[HTTPAuthorizationCredentials]
 
 
 async def require_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), x_device_token: Optional[str] = Header(default=None)) -> dict:
-    device = await require_device(x_device_token) if x_device_token else None
+    device = await require_device(x_device_token) if x_device_token is not None else None
     user, _ = await decode_credentials(credentials, device)
     if not user.get("is_anonymous") and user.get("is_email_verified") is False:
         raise HTTPException(
@@ -513,7 +539,7 @@ async def require_session_user(
     x_device_token: Optional[str] = Header(default=None),
 ) -> dict:
     """Allow an unverified account to inspect its state or request deletion."""
-    device = await require_device(x_device_token) if x_device_token else None
+    device = await require_device(x_device_token) if x_device_token is not None else None
     user, _ = await decode_credentials(credentials, device)
     return user
 
@@ -525,8 +551,8 @@ async def require_registered_account(user: dict = Depends(require_auth)) -> dict
     return user
 
 
-async def auth_context(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> tuple[dict, dict]:
-    return await decode_credentials(credentials)
+async def auth_context(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), device: Optional[dict] = Depends(optional_device)) -> tuple[dict, dict]:
+    return await decode_credentials(credentials, device)
 
 
 def assert_identity(path_user_id: str, user: dict) -> None:
@@ -613,6 +639,7 @@ def access_status(user: dict) -> dict:
     count = user.get("search_count", 0)
     return {
         "user_id": user["id"], "search_count": count,
+        "quota_migration_review_required": user.get("quota_migration_review_required", False),
         "free_searches_remaining": max(0, FREE_SEARCH_LIMIT - count),
         "searches_remaining": "unlimited" if pro else max(0, FREE_SEARCH_LIMIT - count),
         "pro": pro, "subscription_type": user.get("subscription_type", "free") if pro else "free",
@@ -627,12 +654,18 @@ def search_limit_error(user: dict):
     })
 
 
+def assert_quota_migrated(user: dict) -> None:
+    if not is_pro(user) and user.get("quota_migration_review_required"):
+        raise HTTPException(status_code=409, detail={"code": "ACCOUNT_QUOTA_MIGRATION_REQUIRED", "message": "Your previous search allowance needs review. Please contact support.", **access_status(user)})
+
+
 async def consume_search_quota(user: dict) -> int:
     """The conditional Mongo update allows exactly three free results across all sessions."""
     if is_pro(user):
         return user["search_count"]
+    assert_quota_migrated(user)
     account = await users_collection.find_one_and_update(
-        {"id": user["id"], "search_count": {"$lt": FREE_SEARCH_LIMIT},
+        {"id": user["id"], "quota_migration_review_required": {"$ne": True}, "search_count": {"$lt": FREE_SEARCH_LIMIT},
          "deletion_status": {"$nin": ["pending", "deleting"]}},
         {"$inc": {"search_count": 1}, "$set": {"updated_at": utcnow()}},
         return_document=ReturnDocument.AFTER,
@@ -682,7 +715,7 @@ async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizat
     }
     # New registered accounts receive their own three-search allowance.
     user = {
-        "id": user_id, **verification_fields, "search_count": 0,
+        "id": user_id, **verification_fields, "search_count": 0, "account_quota_version": 1,
         "subscription_type": "free", "pro": False,
         "revenuecat_app_user_id": None, "created_at": now,
     }
@@ -921,10 +954,9 @@ async def auth_refresh(data: TokenRefreshRequest, device: Optional[dict] = Depen
     session = await sessions_collection.find_one({"id": payload["sid"], "user_id": payload["sub"]})
     if not session or session.get("revoked_at") or session.get("expires_at", utcnow()) <= utcnow() or session.get("refresh_token_hash") != token_hash(data.refresh_token):
         if session:
-            await sessions_collection.update_many({"user_id": payload["sub"]}, {"$set": {"revoked_at": utcnow()}})
+            await sessions_collection.update_one({"id": payload["sid"]}, {"$set": {"revoked_at": utcnow()}})
         raise HTTPException(status_code=401, detail="Refresh session is invalid")
-    if device:
-        session = await bind_session_device(session, device)
+    session = await bind_session_device(session, device)
     user = await users_collection.find_one({"id": payload["sub"]})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
@@ -939,7 +971,7 @@ async def auth_refresh(data: TokenRefreshRequest, device: Optional[dict] = Depen
         {"$set": {"refresh_token_hash": token_hash(next_refresh_token), "expires_at": utcnow() + timedelta(days=session_expire_days(user)), "updated_at": utcnow()}},
     )
     if not updated.modified_count:
-        await sessions_collection.update_many({"user_id": user["id"]}, {"$set": {"revoked_at": utcnow()}})
+        await sessions_collection.update_one({"id": payload["sid"]}, {"$set": {"revoked_at": utcnow()}})
         raise HTTPException(status_code=401, detail="Refresh session is invalid")
     return {"access_token": create_access_token(user, payload["sid"]), "refresh_token": next_refresh_token, "token_type": "bearer", "user": safe_user(await account_usage(user))}
 
@@ -1093,6 +1125,7 @@ async def delete_profile_picture(user: dict = Depends(require_auth)):
 @api_router.post("/search")
 async def search_restaurants(search_req: SearchRequest, user: dict = Depends(require_auth)):
     user = await verify_subscription(user)
+    assert_quota_migrated(user)
     if not is_pro(user) and user["search_count"] >= FREE_SEARCH_LIMIT:
         raise search_limit_error(user)
     if not GOOGLE_MAPS_API_KEY:
