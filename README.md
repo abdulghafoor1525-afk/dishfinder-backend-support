@@ -217,13 +217,13 @@ usage. Active Pro searches do not spend free credits. Logout, login, new device
 registration, reinstalling, and changing local storage cannot reset the account
 counter. Each separate newly registered account gets its own allowance.
 
-Existing account counters are preserved. A legacy account missing `search_count`
-is initialized once, atomically, from its stored search-history count capped at
-three. Historical device usage cannot reliably be assigned to an account and is
-not imported. Guest data is neither exposed nor automatically merged; legacy
-records remain stored pending an approved retention/migration decision. Back up
-MongoDB before rollout and review this legacy-account initialization choice.
-No production database was changed during implementation.
+Existing account-era counters are preserved. Versioned legacy initialization
+preserves an account's own counter and, for device-era accounts, its own history
+floor using a maximum rather than a sum. Shared device totals are never assigned
+to an account. Ambiguous device-era records require review before further free
+searches; see [multi-device authentication](#multi-device-authentication-and-stale-device-recovery).
+Guest data is neither exposed nor automatically merged. No production database
+was changed during implementation.
 
 ### Subscription verification and setup
 
@@ -266,9 +266,10 @@ Provider references: [REST v1 authentication](https://www.revenuecat.com/docs/ap
 ### Updated and new APIs
 
 Use `Authorization: Bearer <access_token>` on every feature API.
-`X-Device-Token` is optional for registered accounts; existing valid device
-credentials remain accepted. Registration/login/refresh no longer require
-installation enrollment. Keep using refresh rotation and discard tokens at logout.
+`X-Device-Token` is optional at registration/login, but a supplied credential
+must be valid. Sessions issued with a device credential require that same
+credential on protected requests, refresh and logout. Legacy bearer-only sessions
+continue without a device header until first bound. See the recovery contract below.
 
 | Method | Endpoint | Behavior |
 | --- | --- | --- |
@@ -427,7 +428,7 @@ verification gates, favourites/history/image isolation, history deletion without
 quota reset, failed searches, forged SDK claims, RevenueCat outages/malformed
 responses, expiry, refunds, sandbox rejection, cancellation and grace periods.
 The existing account deletion, database lifecycle and email tests also run.
-Implementation verification: all 38 tests passed with the pinned dependencies
+Implementation verification: all 48 tests passed with the pinned dependencies
 in `requirements-test.txt`; Python compilation and `git diff --check` also passed.
 
 Before release:
@@ -448,3 +449,213 @@ Before release:
    retention duration or legal-right guarantees were added. This backend serves
    the revised pages immediately when deployed, so coordinate policy approval
    with deployment.
+
+
+## Multi-device authentication and stale-device recovery
+
+### Session behavior
+
+Every password login creates an independent session ID. Signing in on device B
+does not revoke device A. `POST /api/auth/logout` revokes only the session named
+by the bearer token. Refresh tokens rotate using the existing atomic
+compare-and-swap; replay revokes only the affected session, so other devices are
+not signed out. Account deletion still revokes **all** sessions and existing
+password, verification, grace-period and ownership rules still apply.
+
+Device binding is checked on access requests, refresh and logout. For a session
+created with `X-Device-Token`, send both its bearer token and that same device
+credential. Omitting the header does not bypass binding. A valid credential for
+another installation cannot move a session. Old bearer-only sessions remain
+usable without a device credential; the first valid device header binds that
+session atomically (including old `device_id: null` records). Invalid supplied
+credentials always fail, including at login and enrollment; they are never
+silently accepted or replaced.
+
+### Exact frontend recovery sequence
+
+1. Submit `POST /api/auth/device` to validate the stored credential, or attempt
+   login with it. On **401 `detail.code = DEVICE_CREDENTIAL_INVALID`**, discard
+   the rejected device token and that installation's old access/refresh tokens.
+   Do not retry them against the replacement installation identity.
+2. Enroll with `POST /api/auth/device`, **omitting `X-Device-Token` entirely**.
+   Do not send an empty header or the rejected token. No bearer token is needed.
+   For iOS send `{"platform":"ios"}`. For Android send
+   `{"platform":"android","android_id":"0123456789abcdef"}`; the ID must be
+   16 hexadecimal characters. For web send `{"platform":"web"}`.
+3. Store the new `device_token`, then retry email/password login **once**, using
+   it in `X-Device-Token`. Save the newly returned JWT pair.
+4. Send the new device credential with the new session on protected requests,
+   refresh and logout. Stop recovery after this one retry; show any subsequent
+   error. Invalid passwords, verification errors and quota errors must not
+   trigger an enrollment loop.
+
+**Existing device-bound sessions require fresh password login after
+re-enrollment.** Their binding is not transferred, even if the Android ID is the
+same. Other installations' sessions remain valid. Missing-device errors require
+supplying the original credential, or fresh enrollment/login if it has been lost.
+Device/session mismatch requires fresh login on the current installation, not
+silently rebinding the old JWT. There is no frontend change in this repository.
+
+### Endpoints, statuses and payloads
+
+| Endpoint | Request | Success / errors |
+| --- | --- | --- |
+| `POST /api/auth/device` | Platform body; optional existing device header | `200 {"device_token":"<opaque-token>"}`; invalid header `401 DEVICE_CREDENTIAL_INVALID`; invalid platform/body or missing Android ID `422`. No header means new enrollment. |
+| `POST /api/auth/login` | Email/password; optional device header | `200` JWT pair and account usage; supplied stale header `401 DEVICE_CREDENTIAL_INVALID`; wrong password `401` with legacy string detail `"Invalid email or password"`. |
+| `POST /api/auth/refresh` | `{"refresh_token":"<current-refresh-jwt>"}` plus original device header for bound sessions | `200` rotated JWT pair and account usage; credential/binding failures below; expired, revoked or replayed refresh `401` with existing readable detail. |
+| `POST /api/auth/logout` | Bearer access JWT plus original device header for bound sessions | `200 {"message":"Logged out"}`; revokes current session only. |
+| `GET /api/auth/me`, `/api/users/me` | Bearer JWT plus bound device header | `200` account with account-owned usage. `/auth/me` also accepts unverified accounts. |
+| `GET /api/subscriptions/status/me` | Same authenticated headers | `200` account-owned usage and server-verified entitlement; provider verification failure `503 SUBSCRIPTION_VERIFICATION_UNAVAILABLE`. |
+| `POST /api/search` | Same authenticated headers and existing search body | `200` results plus account-owned usage; `403 EMAIL_NOT_VERIFIED`, `403 SEARCH_LIMIT_REACHED`, or `409 ACCOUNT_QUOTA_MIGRATION_REQUIRED`. |
+
+All device errors have HTTP **401** and this shape:
+
+```json
+{
+  "detail": {
+    "code": "DEVICE_CREDENTIAL_INVALID",
+    "message": "Invalid device credential"
+  }
+}
+```
+
+| `detail.code` | `detail.message` | Meaning |
+| --- | --- | --- |
+| `DEVICE_CREDENTIAL_REQUIRED` | `Device registration required` | A device-bound session was used without its device credential. |
+| `DEVICE_CREDENTIAL_INVALID` | `Invalid device credential` | The supplied header is empty, malformed, or its hash has no device record. |
+| `DEVICE_SESSION_MISMATCH` | `Session belongs to another device; sign in again` | Valid credential, but not the credential bound to this session. |
+
+Readable messages and HTTP 401 are preserved; device error `detail` is now an
+object rather than a string. Clients must read `detail.code` and `detail.message`.
+Do not treat every 401 as a stale-device error.
+
+Example login after enrollment:
+
+```http
+POST /api/auth/login
+Content-Type: application/json
+X-Device-Token: <new-device-token>
+
+{"email":"person@example.com","password":"a-long-private-password"}
+```
+
+`200` response excerpt:
+
+```json
+{
+  "access_token": "<new-access-jwt>",
+  "refresh_token": "<new-refresh-jwt>",
+  "token_type": "bearer",
+  "user": {
+    "id": "<account-id>",
+    "search_count": 2,
+    "free_searches_remaining": 1,
+    "searches_remaining": 1,
+    "quota_migration_review_required": false,
+    "pro": false,
+    "subscription_type": "free",
+    "pro_expires_at": null
+  }
+}
+```
+
+An unverified password login retains the existing **403** body with top-level
+`code: "EMAIL_NOT_VERIFIED"`, `message`, JWT pair and `user`; those JWTs permit
+account inspection/deletion but cannot search. Protected feature errors use
+`detail.code`. Expired/invalid access tokens remain `401`. Cross-account path
+access remains `403`, and owner-filtered entry lookups remain `404`.
+
+For example, after the last credit is used, `POST /api/search` returns **403**:
+
+```json
+{
+  "detail": {
+    "code": "SEARCH_LIMIT_REACHED",
+    "message": "Your three free searches are used. Upgrade to Pro to continue.",
+    "user_id": "<account-id>",
+    "search_count": 3,
+    "free_searches_remaining": 0,
+    "searches_remaining": 0,
+    "quota_migration_review_required": false,
+    "pro": false,
+    "subscription_type": "free",
+    "pro_expires_at": null
+  }
+}
+```
+
+Login/refresh return usage under `user`; account endpoints return it on the user
+object; search and subscription status return it at the top level. These all
+read `users.search_count`, never the installation counter. Active verified Pro
+returns `searches_remaining: "unlimited"` and retains its unused free count.
+Subscriptions remain keyed to the account ID. Results from simultaneous searches
+may report different counts as each credit is consumed; the next read returns
+the shared persisted count. Reinstalling/enrolling never updates account usage.
+
+### Legacy quota migration considerations
+
+The historical implementation migrated an account's usage **out to a device**,
+then shared device usage between guests and multiple registered accounts.
+`legacy_quota_id` is a migration destination, not proof that all its searches
+belonged to that account. Old `sessions.quota_id` links also do not prove exclusive
+ownership. Neither stable Android IDs nor a fresh installation token can safely
+reconstruct which account spent a shared credit.
+
+On first account access, a conditional Mongo update sets
+`users.account_quota_version = 1`. New registrations start with this version and
+zero usage. Existing account-era counters are authoritative. If a counter is
+missing it uses that account's stored history, capped at three. For device-era
+records (legacy migration fields or old sessions with quota IDs), the account's
+own counter/history maximum is retained using `$max`, never summed and never
+lowered. Migration and searches remain safe under concurrent requests.
+
+If device-era evidence exists and the attributable usage is below three, the
+backend persists `quota_migration_review_required = true`. It does **not** import
+the device aggregate, assign guest/another account's history, or grant new free
+searches. Further non-Pro searches return **409**:
+
+```json
+{
+  "detail": {
+    "code": "ACCOUNT_QUOTA_MIGRATION_REQUIRED",
+    "message": "Your previous search allowance needs review. Please contact support.",
+    "user_id": "<account-id>",
+    "search_count": 2,
+    "free_searches_remaining": 1,
+    "searches_remaining": 1,
+    "quota_migration_review_required": true,
+    "pro": false,
+    "subscription_type": "free",
+    "pro_expires_at": null
+  }
+}
+```
+
+In this case the numeric remaining count is based on known attributable usage;
+it is **not permission to search** until review is resolved. Signing in,
+re-enrollment, clearing history and new sessions do not clear this persisted flag.
+Verified Pro access, account inspection and account deletion remain available.
+An attributable total of three is already exhausted and needs no review to
+prevent additional free searches. Historical history entries did not distinguish
+free from paid searches, so history-based initialization is conservative and
+should be reviewed against available purchase/audit records.
+
+Before rollout, back up and review affected accounts. An operator must determine
+consumed free usage from trustworthy account-specific records, preserve at least
+the existing counter with `$max`, and explicitly clear the review flag only when
+resolved. If no trustworthy attribution exists, leave the account under review;
+there is no automatic way to both promise no extra credits and avoid charging
+another account's shared usage. No database migration or operator write was run
+against production. Device metadata/legacy counters remain stored for compatibility
+and audit, but do not authorize account searches.
+
+### Multi-device verification
+
+`python -m unittest discover -v`: **48 tests passed**, including two real
+enrollment/login flows, independent logout, refresh rotation/replay isolation,
+concurrent use of the last credit, stale-token recovery, re-enrollment retaining
+usage, missing/mismatched bindings, invalid passwords, unverified search rejection,
+account isolation, legacy usage floors/review, account deletion and subscription
+verification. MongoDB and external providers are mocked; staging MongoDB and
+native-client integration validation remain release checks. No deployment or
+frontend edits were performed.
