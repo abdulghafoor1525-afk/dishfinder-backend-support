@@ -8,13 +8,14 @@ from typing import Literal, Optional
 import asyncio
 from contextlib import suppress
 import logging
+import re
 import os
 import secrets
 import uuid
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, UploadFile, File, Header
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, UploadFile, File, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -80,7 +81,7 @@ app.add_middleware(
     allow_origins=[origin for origin in os.environ.get("CORS_ORIGINS", "").split(",") if origin],
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-Device-Token"],
+    allow_headers=["Authorization", "Content-Type", "X-Device-Token", "X-Guest-ID", "X-Store-User"],
 )
 api_router = APIRouter(prefix="/api")
 auth_router = APIRouter(prefix="/api/auth")
@@ -93,6 +94,7 @@ class UserCreate(BaseModel):
 
 class DeviceRegistration(BaseModel):
     platform: Literal["android", "ios", "web"]
+    guest: bool = False
     android_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{16}$")
     # Compatibility metadata only; never used to grant or reset account credits.
     legacy_search_count: int = Field(default=0, ge=0, le=FREE_SEARCH_LIMIT)
@@ -202,7 +204,7 @@ def serialize(doc):
 def safe_user(user: dict) -> dict:
     result = serialize(user)
     for private_field in (
-        "_quota_id",
+        "_quota_id", "guest_debits", "guest_store", "revenuecat_app_user_id",
         "account_quota_version",
         "legacy_quota_migrated",
         "legacy_quota_id",
@@ -238,6 +240,7 @@ async def purge_account(user: dict) -> None:
     await favourites_collection.delete_many({"user_id": user_id})
     await search_history_collection.delete_many({"user_id": user_id})
     await subscriptions_collection.delete_many({"user_id": user_id})
+    await subscriptions_collection.update_many({"owner": user_id}, {"$set": {"owner": "deleted"}})
     image_id = user.get("profileImageId")
     if image_id and ObjectId.is_valid(image_id):
         try:
@@ -451,18 +454,31 @@ async def bind_session_device(session: dict, device: Optional[dict]) -> dict:
 @auth_router.post("/device")
 async def register_device(
     data: DeviceRegistration,
+    request: Request,
     x_device_token: Optional[str] = Header(default=None),
 ):
     if x_device_token is not None:
         device = await require_device(x_device_token)
         raw_token = x_device_token
     else:
-        if data.platform == "android" and not data.android_id:
+        # Bound new identities per network per hour without storing IP addresses.
+        address = request.client.host if request.client else "unknown"
+        hour = utcnow().strftime("%Y%m%d%H")
+        bucket = "enroll:" + token_hash(JWT_SECRET + hour + address)
+        try:
+            rate = await device_quotas_collection.find_one_and_update(
+                {"_id": bucket}, {"$inc": {"attempts": 1}, "$set": {"expires_at": utcnow() + timedelta(hours=2)}},
+                upsert=True, return_document=ReturnDocument.AFTER)
+        except DuplicateKeyError:
+            raise HTTPException(429, "Please retry registration later")
+        if rate["attempts"] > 30:
+            raise HTTPException(429, "Please retry registration later")
+        if not data.guest and data.platform == "android" and not data.android_id:
             raise HTTPException(status_code=422, detail="Android device identifier required")
         raw_token = secrets.token_urlsafe(32)
         device_id = token_hash(raw_token)
-        quota_id = token_hash(f"android:{data.android_id.lower()}") if data.platform == "android" else device_id
-        # Retain legacy installation metadata; account quotas are enforced on users.
+        quota_id = token_hash(f"android:{data.android_id.lower()}") if data.platform == "android" and not data.guest else device_id
+        # Keep compatibility with existing installation credentials.
         try:
             await device_quotas_collection.update_one(
                 {"_id": quota_id},
@@ -478,11 +494,105 @@ async def register_device(
             {"_id": device["quota_id"]},
             {"$max": {"search_count": data.legacy_search_count}},
         )
-    return {"device_token": raw_token}
+    if data.guest:
+        if not device.get("guest_user_id"):
+            device = await devices_collection.find_one_and_update(
+                {"_id": device["_id"], "guest_user_id": None},
+                {"$set": {"guest_user_id": str(uuid.uuid4())}}, return_document=ReturnDocument.AFTER
+            ) or await require_device(raw_token)
+        await devices_collection.update_one({"_id": device["_id"], "guest_count": {"$exists": False}},
+                                            {"$set": {"guest_count": 0, "recent": []}})
+    return {"device_token": raw_token, "guest_id": device.get("guest_user_id")}
+
+
+async def reconcile_guest(user: dict, device: Optional[dict], *, signing_in: bool = False) -> dict:
+    if not device or "guest_count" not in device:
+        return user
+    claimant = token_hash(user["id"])
+    # Claim each completed guest search once. Retrying after a partial write
+    # is safe because the debit and its receipt share one account update.
+    entries = {entry["id"]: entry for entry in device.get("recent", [])}
+    # A long Pro session may evict free searches from the recent list.
+    for key in device.get("free_receipts", []):
+        entries[key] = {"id": key, "free": True}
+    for entry in entries.values():
+        key = entry["id"]
+        owner = "claims." + key
+        previous = device.get("claims", {}).get(key)
+        if previous is None:
+            claimed = await devices_collection.find_one_and_update(
+                {"_id": device["_id"], owner: {"$exists": False}},
+                {"$set": {owner: claimant}}, return_document=ReturnDocument.AFTER)
+            if not claimed:
+                claimed = await devices_collection.find_one({"_id": device["_id"]})
+            previous = (claimed or {}).get("claims", {}).get(key)
+        if previous != claimant or key in user.get("guest_debits", []):
+            continue
+        if entry["free"]:
+            await users_collection.update_one(
+                {"id": user["id"], "guest_debits": {"$ne": key}, "search_count": {"$lt": FREE_SEARCH_LIMIT}},
+                {"$inc": {"search_count": 1}, "$addToSet": {"guest_debits": key}})
+    user = await users_collection.find_one({"id": user["id"]})
+    if not user or account_deletion_blocks_access(user):
+        raise HTTPException(401, "Account unavailable")
+    if signing_in and device["guest_count"] > user["search_count"] and not is_pro(user):
+        user = await users_collection.find_one_and_update(
+            {"id": user["id"]}, {"$max": {"search_count": min(FREE_SEARCH_LIMIT, device["guest_count"])}},
+            return_document=ReturnDocument.AFTER)
+    if device["guest_count"] < user["search_count"]:
+        await devices_collection.update_one({"_id": device["_id"]}, {"$max": {"guest_count": user["search_count"]}})
+    return user
+
+
+async def discovery_user(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+                         device: Optional[dict] = Depends(optional_device),
+                         x_guest_id: Optional[str] = Header(None), x_store_user: Optional[str] = Header(None)):
+    if credentials or "authorization" in request.headers:
+        user = await require_auth(credentials, request.headers.get("x-device-token"))
+        if device and "guest_count" in device:
+            user = await reconcile_guest(user, device)
+            user["_device"] = device["_id"]
+            user["_guest_count"] = max(device["guest_count"], user["search_count"])
+        return user
+    if not device or "guest_count" not in device or not x_guest_id:
+        raise HTTPException(401, "Guest registration or sign-in required")
+    if x_guest_id != device.get("guest_user_id") or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", x_guest_id):
+        raise HTTPException(401, "Invalid guest identifier")
+    if x_store_user:
+        if not re.fullmatch(r"\$RCAnonymousID:[0-9a-fA-F]{32}", x_store_user):
+            raise HTTPException(400, "Invalid store identity")
+        try:
+            # Reserve anonymous store IDs independently of reinstalls and account logouts.
+            binding = await subscriptions_collection.find_one_and_update(
+                {"_id": "anonymous:" + token_hash(x_store_user)},
+                {"$setOnInsert": {"device": device["_id"]}}, upsert=True, return_document=ReturnDocument.AFTER)
+            if binding["device"] != device["_id"] or binding.get("owner"):
+                raise HTTPException(409, "Store identity already linked. Refresh or restore purchases.")
+            if device.get("store_id") != x_store_user:
+                await devices_collection.update_one({"_id": device["_id"]}, {"$set": {"store_id": x_store_user}})
+        except DuplicateKeyError:
+            raise HTTPException(409, "Store identity already in use")
+    elif device.get("store_id"):
+        # During a transient SDK failure retain the last bound anonymous ID.
+        x_store_user = device["store_id"]
+    return {"id": x_guest_id, "is_anonymous": True, "_device": device["_id"],
+            "store_id": x_store_user, "search_count": device["guest_count"]}
 
 
 async def issue_session(user: dict, device: Optional[dict] = None, session_id: Optional[str] = None) -> dict:
     """Issue a session; optional legacy device credentials do not affect usage."""
+    user = await reconcile_guest(await account_usage(user), device, signing_in=True)
+    if device and device.get("store_id") and not user.get("is_anonymous"):
+        store_id = device["store_id"]
+        binding = await subscriptions_collection.find_one_and_update(
+            {"_id": "anonymous:" + token_hash(store_id), "device": device["_id"],
+             "$or": [{"owner": {"$exists": False}}, {"owner": user["id"]}]},
+            {"$set": {"owner": user["id"]}}, return_document=ReturnDocument.AFTER)
+        # RevenueCat may decline to merge an existing customer with a previous alias.
+        # Keep a server-verified fallback only for the first account that claimed it.
+        if binding and binding.get("paid"):
+            await users_collection.update_one({"id": user["id"]}, {"$set": {"guest_store": store_id}})
+        await devices_collection.update_one({"_id": device["_id"], "store_id": store_id}, {"$unset": {"store_id": ""}})
     session_id = session_id or str(uuid.uuid4())
     refresh_token = create_refresh_token(user, session_id)
     expires_at = utcnow() + timedelta(days=session_expire_days(user))
@@ -561,8 +671,7 @@ def assert_identity(path_user_id: str, user: dict) -> None:
 
 
 def is_pro(user: dict) -> bool:
-    # Paid access belongs only to registered accounts, never to the device.
-    if user.get("is_anonymous"):
+    if user.get("is_anonymous") and not user.get("store_id"):
         return False
     expiry = user.get("pro_expires_at")
     return bool(user.get("pro")) and bool(user.get("subscription_verified_at")) and expiry is not None and expiry > utcnow()
@@ -713,7 +822,7 @@ async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizat
         "email_verification_sent_at": now,
         "updated_at": now,
     }
-    # New registered accounts receive their own three-search allowance.
+    # Session creation reconciles installation usage before returning the allowance.
     user = {
         "id": user_id, **verification_fields, "search_count": 0, "account_quota_version": 1,
         "subscription_type": "free", "pro": False,
@@ -1123,7 +1232,7 @@ async def delete_profile_picture(user: dict = Depends(require_auth)):
 
 
 @api_router.post("/search")
-async def search_restaurants(search_req: SearchRequest, user: dict = Depends(require_auth)):
+async def search_restaurants(search_req: SearchRequest, user: dict = Depends(discovery_user)):
     user = await verify_subscription(user)
     assert_quota_migrated(user)
     if not is_pro(user) and user["search_count"] >= FREE_SEARCH_LIMIT:
@@ -1151,9 +1260,62 @@ async def search_restaurants(search_req: SearchRequest, user: dict = Depends(req
     within.sort(key=lambda item: item["distance_miles"])
     beyond.sort(key=lambda item: item["distance_miles"])
     # Reserve only a completed search. This is atomic, so results beyond the free limit are never returned.
-    search_count = await consume_search_quota(user)
-    await search_history_collection.insert_one({"id": str(uuid.uuid4()), "user_id": user["id"], "dish_name": search_req.dish_name, "latitude": search_req.latitude, "longitude": search_req.longitude, "radius_miles": search_req.radius_miles, "results_count": len(within), "timestamp": utcnow()})
-    return {"results": within, "results_beyond_radius": beyond, "radius_miles": search_req.radius_miles, "message": "success", **access_status({**user, "search_count": search_count})}
+    item = {"id": str(uuid.uuid4()), **search_req.model_dump(), "results_count": len(within), "timestamp": utcnow()}
+    if user.get("is_anonymous"):
+        free = not is_pro(user)
+        selector = {"_id": user["_device"]}
+        if free:
+            selector["guest_count"] = {"$lt": FREE_SEARCH_LIMIT}
+        receipt = {"id": item["id"], "free": free}
+        changes = {
+            "$inc": {"guest_count": int(free)}, "$set": {"updated_at": utcnow()},
+            "$push": {"recent": {"$each": [receipt], "$slice": -20}},
+        }
+        if free:
+            changes["$push"]["free_receipts"] = item["id"]
+        device = await devices_collection.find_one_and_update(selector, changes, return_document=ReturnDocument.AFTER)
+        if not device:
+            raise search_limit_error({**user, "search_count": FREE_SEARCH_LIMIT})
+        search_count = device["guest_count"]
+    else:
+        if user.get("_device") and not is_pro(user) and user["_guest_count"] < FREE_SEARCH_LIMIT:
+            # Compare-and-swap the shared installation slot after provider success.
+            # A simultaneous guest search can never spend this same last slot.
+            slot = await devices_collection.update_one(
+                {"_id": user["_device"], "guest_count": user["_guest_count"]},
+                {"$inc": {"guest_count": 1}})
+            if not slot.modified_count:
+                raise HTTPException(409, "Search allowance changed. Please retry.")
+        search_count = await consume_search_quota(user)
+        if user.get("_device"):
+            await devices_collection.update_one({"_id": user["_device"]}, {"$max": {"guest_count": search_count}})
+        await search_history_collection.insert_one({**item, "user_id": user["id"]})
+    return {"results": within, "results_beyond_radius": beyond, "radius_miles": search_req.radius_miles,
+            "message": "success", "history_item": serialize(item), **access_status({**user, "search_count": search_count})}
+
+
+class GuestRecent(SearchRequest):
+    id: uuid.UUID
+    results_count: int = Field(ge=0, le=20)
+    timestamp: datetime
+
+
+@api_router.post("/search-history/me")
+async def import_recents(items: list[GuestRecent], user: dict = Depends(require_auth), device: dict = Depends(require_device)):
+    if len(items) > 20:
+        raise HTTPException(422, "Import up to 20 recent searches")
+    user = await reconcile_guest(user, device)
+    current = await devices_collection.find_one({"_id": device["_id"]})
+    if not current:
+        raise device_error("DEVICE_CREDENTIAL_INVALID", "Please sign in again")
+    for item in items:
+        key = str(item.id)
+        if current.get("claims", {}).get(key) != token_hash(user["id"]):
+            continue
+        await search_history_collection.update_one(
+            {"_id": "guest:" + key},
+            {"$setOnInsert": {**item.model_dump(), "id": key, "user_id": user["id"]}}, upsert=True)
+    return await history_for(user)
 
 
 async def history_for(user: dict):
@@ -1292,7 +1454,7 @@ async def subscription_status(user: dict) -> dict:
 
 
 @api_router.get("/subscriptions/status/me")
-async def get_my_subscription_status(user: dict = Depends(require_auth)):
+async def get_my_subscription_status(user: dict = Depends(discovery_user)):
     return await subscription_status(await verify_subscription(user))
 
 
@@ -1306,12 +1468,20 @@ def provider_date(value) -> Optional[datetime]:
     return as_utc_naive(datetime.fromisoformat(value.replace("Z", "+00:00"))) if value else None
 
 
-async def verify_subscription(user: dict, required: bool = False) -> dict:
-    """Read RevenueCat using the JWT account ID; never trust SDK entitlement assertions.
+async def verify_subscription(user: dict, required: bool = False, fallback: bool = False) -> dict:
+    """Verify the account or bound anonymous store identity against RevenueCat.
 
     Re-read for every search/status/sync so refunds and transfers cannot use a
     locally cached grant. Provider outages fail closed without spending credits.
     """
+    guest = user.get("is_anonymous")
+    store_id = user.get("store_id") if guest else user["id"]
+    if fallback:
+        store_id = user["guest_store"]
+    if guest and not store_id:
+        if required:
+            raise HTTPException(409, "Initialize your store before syncing")
+        return user
     if not REVENUECAT_SECRET_API_KEY:
         if required or user.get("pro"):
             raise HTTPException(status_code=503, detail={"code": "SUBSCRIPTION_VERIFICATION_UNAVAILABLE", "message": "Subscription verification is not configured."})
@@ -1319,7 +1489,7 @@ async def verify_subscription(user: dict, required: bool = False) -> dict:
     try:
         async with httpx.AsyncClient(timeout=15) as http_client:
             response = await http_client.get(
-                f"https://api.revenuecat.com/v1/subscribers/{quote(user['id'], safe='')}",
+                f"https://api.revenuecat.com/v1/subscribers/{quote(store_id, safe='')}",
                 headers={"Authorization": f"Bearer {REVENUECAT_SECRET_API_KEY}"},
             )
             response.raise_for_status()
@@ -1342,10 +1512,18 @@ async def verify_subscription(user: dict, required: bool = False) -> dict:
         ), pro)
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         raise HTTPException(status_code=503, detail={"code": "SUBSCRIPTION_VERIFICATION_UNAVAILABLE", "message": "Unable to verify subscription. Please try again."})
+    if not pro and not guest and not fallback and user.get("guest_store"):
+        return await verify_subscription(user, required=True, fallback=True)
+    if guest and pro:
+        result = await subscriptions_collection.update_one(
+            {"_id": "anonymous:" + token_hash(store_id), "device": user["_device"], "owner": {"$exists": False}},
+            {"$set": {"paid": True}})
+        if not result.matched_count:
+            raise HTTPException(409, "Store identity changed. Please refresh.")
     now = utcnow()
     fields = {
         "pro": pro, "subscription_type": plan, "pro_expires_at": expires,
-        "subscription_verified_at": now, "revenuecat_app_user_id": user["id"],
+        "subscription_verified_at": now, "revenuecat_app_user_id": store_id,
         "subscription_product_identifier": product,
         "subscription_product_plan_identifier": purchase.get("product_plan_identifier"),
         "updated_at": now,
@@ -1366,12 +1544,13 @@ async def verify_subscription(user: dict, required: bool = False) -> dict:
     except DuplicateKeyError:
         # Concurrent first verifications can race on the unique user_id index.
         await subscriptions_collection.update_one({"user_id": user["id"]}, {"$set": record})
-    await users_collection.update_one({"id": user["id"]}, {"$set": fields})
+    if not guest:
+        await users_collection.update_one({"id": user["id"]}, {"$set": fields})
     return {**user, **fields}
 
 
 @api_router.post("/subscriptions/sync")
-async def sync_subscription(data: SubscriptionSync, user: dict = Depends(require_registered_account)):
+async def sync_subscription(data: SubscriptionSync, user: dict = Depends(discovery_user)):
     """Legacy SDK payload remains accepted; only RevenueCat's server response grants access."""
     user = await verify_subscription(user, required=True)
     # Preserve SDK display metadata only. None of these fields grants access.
@@ -1387,9 +1566,10 @@ async def sync_subscription(data: SubscriptionSync, user: dict = Depends(require
     await subscriptions_collection.update_one({"user_id": user["id"]}, {"$set": metadata})
     # Older SDK sync versions mirrored display prices onto users; retire those
     # fields so the subscription record is the single source of display prices.
-    await users_collection.update_one({"id": user["id"]}, {"$unset": {
-        "subscription_price_amount": "", "subscription_price_currency": "", "subscription_price_display": "",
-    }})
+    if not user.get("is_anonymous"):
+        await users_collection.update_one({"id": user["id"]}, {"$unset": {
+            "subscription_price_amount": "", "subscription_price_currency": "", "subscription_price_display": "",
+        }})
     for field in ("subscription_price_amount", "subscription_price_currency", "subscription_price_display"):
         user.pop(field, None)
     return await subscription_status(user)
@@ -1460,6 +1640,8 @@ def _connect_database():
 
 
 async def _create_database_indexes():
+    await devices_collection.create_index("guest_user_id", unique=True, sparse=True)
+    await device_quotas_collection.create_index("expires_at", expireAfterSeconds=0)
     await users_collection.create_index("id", unique=True)
     await sessions_collection.create_index("id", unique=True)
     await users_collection.create_index("email", unique=True, partialFilterExpression={"is_anonymous": False})
