@@ -36,7 +36,7 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
         self.original_client = httpx.AsyncClient
 
     def mock_provider(self, *, entitlement=True, expired=False, cancelled=False, refund=False,
-                      sandbox=False, failure=False, malformed=False, grace=False):
+                      sandbox=False, failure=False, malformed=False, grace=False, anonymous_only=False):
         expiry = server.utcnow() + timedelta(days=-1 if expired else 5)
         self.provider_calls = []
         async def handler(request):
@@ -45,6 +45,8 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
             if 'revenuecat' in request.url.host:
                 if failure:
                     return httpx.Response(503, json={})
+                if anonymous_only and 'RCAnonymousID' not in request.url.path:
+                    return httpx.Response(200, json={'subscriber': {'entitlements': {}, 'subscriptions': {}}})
                 ent = {'product_identifier': 'dishfinder_anually_premium', 'expires_date': server.serialize(expiry)}
                 if grace:
                     ent['grace_period_expires_date'] = server.serialize(server.utcnow() + timedelta(days=1))
@@ -61,6 +63,101 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
 
     async def search_request(self, headers=None):
         return await self.http.post('/api/search', headers=headers or self.headers, json=self.search)
+
+    async def guest_headers(self):
+        result = await self.http.post('/api/auth/device', json={'platform': 'android', 'guest': True})
+        self.assertEqual(result.status_code, 200, result.text)
+        return {'X-Device-Token': result.json()['device_token'], 'X-Guest-ID': result.json()['guest_id']}
+
+    async def test_guest_concurrency_and_registration(self):
+        self.mock_provider()
+        for count in (1, 3):
+            headers = await self.guest_headers()
+            self.assertEqual((await self.http.get('/api/favourites/me', headers=headers)).status_code, 401)
+            self.assertEqual((await self.search_request({**headers, 'X-Guest-ID': 'bad'})).status_code, 401)
+            results = await asyncio.gather(*(self.search_request(headers) for _ in range(6 if count == 3 else 1)))
+            self.assertEqual(sum(r.status_code == 200 for r in results), count)
+            if count == 3:
+                self.assertEqual((await self.search_request(headers)).json()['detail']['code'], 'SEARCH_LIMIT_REACHED')
+            with patch.object(server, 'deliver_verification_email', new=AsyncMock()):
+                signup = await self.http.post('/api/auth/register', headers=headers,
+                    json={'email': f'guest{count}@example.com', 'password': self.password})
+            self.assertEqual(signup.json()['user']['search_count'], count)
+            self.assertEqual(self.database.search_history.count_documents({}), 0)
+
+    async def test_guest_import_retry_and_logout(self):
+        self.mock_provider()
+        headers = await self.guest_headers()
+        self.database.users.update_one({'id': self.user['id']}, {'$set': {'search_count': 1}})
+        item = (await self.search_request(headers)).json()['history_item']
+        for _ in range(2):
+            login = await self.http.post('/api/auth/login', headers=headers,
+                json={'email': self.user['email'], 'password': self.password})
+            self.assertEqual(login.json()['user']['search_count'], 2)
+            account = {**headers, 'Authorization': 'Bearer ' + login.json()['access_token']}
+            imported = await self.http.post('/api/search-history/me', headers=account, json=[item])
+            self.assertEqual(len(imported.json()['history']), 1)
+        self.assertEqual((await self.search_request(account)).status_code, 200)
+        await self.http.post('/api/auth/logout', headers=account)
+        self.assertEqual((await self.search_request(headers)).status_code, 403)
+
+    async def test_guest_subscription_is_verified(self):
+        headers = await self.guest_headers()
+        headers['X-Store-User'] = '$RCAnonymousID:' + 'a' * 32
+        self.mock_provider(entitlement=True)
+        with patch.object(server, 'REVENUECAT_SECRET_API_KEY', 'test'):
+            for _ in range(4):
+                result = await self.search_request(headers)
+                self.assertEqual(result.json()['searches_remaining'], 'unlimited')
+                self.assertEqual(result.json()['search_count'], 0)
+            self.assertIn('RCAnonymousID', self.provider_calls[0].url.path)
+
+    async def test_purchase_before_registration_stays_with_first_account(self):
+        headers = await self.guest_headers()
+        headers['X-Store-User'] = '$RCAnonymousID:' + 'b' * 32
+        self.mock_provider(anonymous_only=True)
+        with patch.object(server, 'REVENUECAT_SECRET_API_KEY', 'test'):
+            sync = await self.http.post('/api/subscriptions/sync', headers=headers, json={
+                'active': False, 'plan': 'free', 'entitlement_identifier': 'dishfinder_pro'})
+            self.assertTrue(sync.json()['pro'])
+            with patch.object(server, 'deliver_verification_email', new=AsyncMock()):
+                signup = await self.http.post('/api/auth/register', headers=headers,
+                    json={'email': 'buyer@example.com', 'password': self.password})
+            user = signup.json()['user']
+            self.assertNotIn('guest_store', user)
+            self.database.users.update_one({'id': user['id']}, {'$set': {'is_email_verified': True}})
+            account = {**headers, 'Authorization': 'Bearer ' + signup.json()['access_token']}
+            self.assertTrue((await self.search_request(account)).json()['pro'])
+            self.assertEqual((await self.search_request(headers)).status_code, 409)
+            self.assertEqual(self.database.users.find_one({'id': user['id']})['guest_store'], headers['X-Store-User'])
+            second = await self.http.post('/api/auth/login', headers=headers,
+                json={'email': self.other['email'], 'password': self.password})
+            other_headers = {**headers, 'Authorization': 'Bearer ' + second.json()['access_token']}
+            self.assertFalse((await self.search_request(other_headers)).json()['pro'])
+            self.assertNotIn('guest_store', self.database.users.find_one({'id': self.other['id']}))
+
+    async def test_guest_and_account_cannot_spend_the_same_last_search(self):
+        self.mock_provider()
+        headers = await self.guest_headers()
+        await self.search_request(headers)
+        await self.search_request(headers)
+        login = await self.http.post('/api/auth/login', headers=headers,
+            json={'email': self.user['email'], 'password': self.password})
+        account = {**headers, 'Authorization': 'Bearer ' + login.json()['access_token']}
+        responses = await asyncio.gather(self.search_request(headers), self.search_request(account))
+        self.assertEqual(sum(response.status_code == 200 for response in responses), 1)
+        for identity in (headers, account):
+            self.assertEqual((await self.search_request(identity)).status_code, 403)
+
+    async def test_guest_device_reuse_and_rate_limit(self):
+        headers = await self.guest_headers()
+        restored = await self.http.post('/api/auth/device', headers=headers, json={'platform': 'android', 'guest': True})
+        self.assertEqual(restored.json()['guest_id'], headers['X-Guest-ID'])
+        self.assertEqual((await self.search_request({**headers, 'Authorization': 'Bearer expired'})).status_code, 401)
+        for _ in range(29):
+            await self.guest_headers()
+        limited = await self.http.post('/api/auth/device', json={'platform': 'ios', 'guest': True})
+        self.assertEqual(limited.status_code, 429)
 
     async def test_three_searches_then_blocked_after_login_refresh_and_new_device(self):
         self.mock_provider()
