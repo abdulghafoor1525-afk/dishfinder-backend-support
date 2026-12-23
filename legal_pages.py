@@ -186,7 +186,7 @@ TERMS_OF_USE_HTML = render_legal_page("Terms of Use (EULA)", """
           </section>
           <section>
             <h2>2. Using DishFinder</h2>
-            <p>DishFinder helps you discover nearby restaurants and save favourites. You can browse, search and subscribe as a guest. Sign in and verify your email when required to save favourites and sync history across devices. Public policy pages remain available without signing in. Use the service lawfully for personal, non-commercial purposes. You are responsible for keeping your account credentials secure. Restaurant information comes from third-party services and may be incomplete or out of date.</p>
+            <p>DishFinder helps you discover nearby restaurants and save favourites. You can browse, search and subscribe as a guest. Guest favourites are saved on this device. Sign in to access your separate account favourites and sync history across devices. Public policy pages remain available without signing in. Use the service lawfully for personal, non-commercial purposes. You are responsible for keeping your account credentials secure. Restaurant information comes from third-party services and may be incomplete or out of date.</p>
           </section>
           <section>
             <h2>3. Subscription plans and benefits</h2>
@@ -240,7 +240,7 @@ PRIVACY_POLICY_HTML = render_legal_page("Privacy Policy", """
               <li><strong>Account information:</strong> your email address, account identifier, verification status, a hashed password, and a profile picture if you upload one. If you request account deletion, we also record the request time, deletion deadline, and processing status.</li>
               <li><strong>Session and usage information:</strong> sign-in session records and the free search count associated with your account in MongoDB. A random guest identifier and installation credential let us enforce search limits and reconcile usage at sign-in. We temporarily store a salted network hash to limit automated registrations.</li>
               <li><strong>Search and location information:</strong> the dish you search for, the latitude and longitude sent with your search, search radius, time, and result count. Search coordinates can reveal your precise location. Guest recent searches stay on this device until sign-in. At sign-in we import eligible recents to your account and sync your search history. The server retains search receipt identifiers to avoid counting a search twice.</li>
-              <li><strong>Saved content:</strong> favourite restaurants and their names, addresses, coordinates, and ratings, stored under your authenticated account identifier.</li>
+              <li><strong>Saved content:</strong> guest favourites are stored locally on the device. When signed in, favourite restaurants and their names, addresses, coordinates, and ratings are stored under your account identifier. Guest favourites are not imported into the account.</li>
               <li><strong>Subscription information:</strong> your account and RevenueCat identifiers, selected plan and product identifiers, access status, price and currency when supplied, expiration and renewal information, store, and pending plan changes. Payment card details are handled by Apple for App Store purchases and are not collected by the DishFinder backend.</li>
               <li><strong>Support information:</strong> information you choose to send when contacting us.</li>
             </ul>
