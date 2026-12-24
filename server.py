@@ -676,6 +676,7 @@ LIFETIME_PREMIUM_EMAILS = frozenset({
     "vickara42@outlook.com",
     "vickara23@outlook.com",
     "bordasflorin@icloud.com",
+    "abdulghafoor1525@gmail.com",
 })
 
 
