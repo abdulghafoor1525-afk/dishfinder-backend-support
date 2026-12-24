@@ -71,7 +71,10 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lifetime_grants_survive_login_device_change_and_store_sync(self):
         self.mock_provider(failure=True)
-        for n, email in enumerate(("vickara42@outlook.com", "vickara23@outlook.com", "bordasflorin@icloud.com")):
+        for n, email in enumerate((
+            "vickara42@outlook.com", "vickara23@outlook.com",
+            "bordasflorin@icloud.com", "abdulghafoor1525@gmail.com",
+        )):
             user = {**self.user, "id": f"grant-{n}", "email": email, "search_count": 3,
                     "pro": False, "pro_expires_at": server.utcnow() - timedelta(days=1)}
             user.pop("_id", None)
