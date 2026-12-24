@@ -670,7 +670,23 @@ def assert_identity(path_user_id: str, user: dict) -> None:
         raise HTTPException(status_code=403, detail="You cannot access another user's data")
 
 
+# Only consult the authenticated database record. Legacy accounts without
+# explicit email verification do not qualify by email alone.
+LIFETIME_PREMIUM_EMAILS = frozenset({
+    "vickara42@outlook.com",
+    "vickara23@outlook.com",
+    "bordasflorin@icloud.com",
+})
+
+
+def has_lifetime_access(user: dict) -> bool:
+    return (user.get("is_anonymous") is False and user.get("is_email_verified") is True
+            and (user.get("email") or "").strip().lower() in LIFETIME_PREMIUM_EMAILS)
+
+
 def is_pro(user: dict) -> bool:
+    if has_lifetime_access(user):
+        return True
     if user.get("is_anonymous") and not user.get("store_id"):
         return False
     expiry = user.get("pro_expires_at")
@@ -746,7 +762,7 @@ def pending_subscription_change(
 def access_status(user: dict) -> dict:
     pro = is_pro(user)
     count = user.get("search_count", 0)
-    return {
+    status = {
         "user_id": user["id"], "search_count": count,
         "quota_migration_review_required": user.get("quota_migration_review_required", False),
         "free_searches_remaining": max(0, FREE_SEARCH_LIMIT - count),
@@ -754,6 +770,14 @@ def access_status(user: dict) -> dict:
         "pro": pro, "subscription_type": user.get("subscription_type", "free") if pro else "free",
         "pro_expires_at": serialize(user.get("pro_expires_at")) if pro else None,
     }
+
+    if has_lifetime_access(user):
+        status.update(subscription_type="lifetime", pro_expires_at=None,
+                      subscription_status="lifetime", will_renew=False,
+                      pending_plan=None, pending_product_identifier=None, pending_activation_at=None,
+                      subscription_price_amount=None, subscription_price_currency=None,
+                      subscription_price_display=None)
+    return status
 
 
 def search_limit_error(user: dict):
@@ -1396,6 +1420,8 @@ async def remove_favourite(user_id: str, place_id: str, user: dict = Depends(req
 
 async def subscription_status(user: dict) -> dict:
     """Return a server-verified subscription snapshot."""
+    if has_lifetime_access(user):
+        return access_status(user)
     pro = is_pro(user)
     record = await subscriptions_collection.find_one({"user_id": user["id"]})
     product_identifier = user.get("subscription_product_identifier") or (record or {}).get("product_identifier")
@@ -1474,6 +1500,8 @@ async def verify_subscription(user: dict, required: bool = False, fallback: bool
     Re-read for every search/status/sync so refunds and transfers cannot use a
     locally cached grant. Provider outages fail closed without spending credits.
     """
+    if has_lifetime_access(user):
+        return user
     guest = user.get("is_anonymous")
     store_id = user.get("store_id") if guest else user["id"]
     if fallback:
@@ -1552,6 +1580,8 @@ async def verify_subscription(user: dict, required: bool = False, fallback: bool
 @api_router.post("/subscriptions/sync")
 async def sync_subscription(data: SubscriptionSync, user: dict = Depends(discovery_user)):
     """Legacy SDK payload remains accepted; only RevenueCat's server response grants access."""
+    if has_lifetime_access(user):
+        return access_status(user)
     user = await verify_subscription(user, required=True)
     # Preserve SDK display metadata only. None of these fields grants access.
     existing = await subscriptions_collection.find_one({"user_id": user["id"]})

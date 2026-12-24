@@ -69,6 +69,42 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 200, result.text)
         return {'X-Device-Token': result.json()['device_token'], 'X-Guest-ID': result.json()['guest_id']}
 
+    async def test_lifetime_grants_survive_login_device_change_and_store_sync(self):
+        self.mock_provider(failure=True)
+        for n, email in enumerate(("vickara42@outlook.com", "vickara23@outlook.com", "bordasflorin@icloud.com")):
+            user = {**self.user, "id": f"grant-{n}", "email": email, "search_count": 3,
+                    "pro": False, "pro_expires_at": server.utcnow() - timedelta(days=1)}
+            user.pop("_id", None)
+            self.database.users.insert_one(user)
+            for platform in ("ios", "android"):
+                device = await self.http.post("/api/auth/device", json={"platform": platform, "guest": True})
+                headers = {"X-Device-Token": device.json()["device_token"]}
+                login = await self.http.post("/api/auth/login", json={"email": email, "password": self.password}, headers=headers)
+                self.assertEqual(login.json()["user"]["subscription_type"], "lifetime")
+                headers["Authorization"] = "Bearer " + login.json()["access_token"]
+                sync = await self.http.post("/api/subscriptions/sync", headers=headers, json={
+                    "active": False, "plan": "free", "entitlement_identifier": "dishfinder_pro"})
+                status = await self.http.get("/api/subscriptions/status/me", headers=headers)
+                search = await self.search_request(headers)
+                for response in (sync, status, search):
+                    self.assertEqual(response.status_code, 200, response.text)
+                    info = response.json()
+                    self.assertTrue(info["pro"])
+                    self.assertEqual(info["searches_remaining"], "unlimited")
+                    self.assertEqual(info["subscription_type"], "lifetime")
+                    self.assertIsNone(info["pro_expires_at"])
+                self.assertEqual(self.database.users.find_one({"id": user["id"]})["search_count"], 3)
+        self.assertFalse(any("revenuecat" in req.url.host for req in self.provider_calls))
+
+    async def test_lifetime_requires_verified_registered_identity(self):
+        named = {**self.user, "email": "vickara42@outlook.com"}
+        for record in (self.user, {**named, "is_anonymous": True}, {**named, "is_email_verified": False},
+                       {k: v for k, v in named.items() if k != "is_email_verified"}):
+            self.assertFalse(server.is_pro(record))
+        response = await self.http.post("/api/subscriptions/sync", headers=self.headers, json={
+            "active": True, "plan": "lifetime", "entitlement_identifier": "dishfinder_pro"})
+        self.assertEqual(response.status_code, 422)
+
     async def test_guest_concurrency_and_registration(self):
         self.mock_provider()
         for count in (1, 3):
