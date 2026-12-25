@@ -30,15 +30,8 @@ def _verification_url(verification_token: str) -> str:
 
 def send_verification_email(email: str, verification_token: str) -> None:
     """Send a mobile-friendly verification email through Resend's HTTPS API."""
-    api_key = os.environ.get("RESEND_API_KEY", "").strip()
-    sender = os.environ.get("EMAIL_FROM", "").strip()
     app_name = os.environ.get("APP_NAME", "DishFinder").strip() or "DishFinder"
     expiry_minutes = os.environ.get("EMAIL_VERIFICATION_EXPIRE_MINUTES", "60").strip()
-
-    if not api_key or not sender:
-        raise EmailConfigurationError(
-            "RESEND_API_KEY and EMAIL_FROM must be configured"
-        )
 
     verification_url = _verification_url(verification_token)
     safe_app_name = escape(app_name)
@@ -74,24 +67,40 @@ def send_verification_email(email: str, verification_token: str) -> None:
 </html>
 """
 
+    _send(email, f"Verify your {app_name} email", text_content, html_content,
+          f"email-verification-{sha256(verification_token.encode()).hexdigest()}")
+
+
+def send_password_reset_email(email: str, code: str, request_id: str) -> None:
+    message = (f"Your DishFinder password reset code is {code}. It expires in 10 minutes. "
+               "If you did not request a password reset, you can ignore this email.")
+    _send(email, "Reset your DishFinder password", message, f"<p>{escape(message)}</p>",
+          f"password-reset-{request_id}")
+
+
+def _send(email: str, subject: str, text: str, html: str, idempotency_key: str) -> None:
+    api_key = os.environ.get("RESEND_API_KEY", "").strip()
+    sender = os.environ.get("EMAIL_FROM", "").strip()
+    if not api_key or not sender:
+        raise EmailConfigurationError("RESEND_API_KEY and EMAIL_FROM must be configured")
     try:
         response = httpx.post(
             RESEND_EMAILS_URL,
             headers={
                 "Authorization": f"Bearer {api_key}",
-                "Idempotency-Key": f"email-verification-{sha256(verification_token.encode()).hexdigest()}",
+                "Idempotency-Key": idempotency_key,
                 "User-Agent": "dishfinder-api/1.0",
             },
             json={
                 "from": sender,
                 "to": [email],
-                "subject": f"Verify your {app_name} email",
-                "text": text_content,
-                "html": html_content,
+                "subject": subject,
+                "text": text,
+                "html": html,
             },
             timeout=20,
         )
         response.raise_for_status()
     except httpx.HTTPError as exc:
         # Do not expose provider responses: they may contain account or recipient details.
-        raise EmailDeliveryError("Resend could not deliver the verification email") from exc
+        raise EmailDeliveryError("Resend could not deliver the email") from exc

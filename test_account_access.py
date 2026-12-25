@@ -61,6 +61,56 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    @patch("email_service.httpx.post")
+    @patch.dict("os.environ", {"RESEND_API_KEY": "test", "EMAIL_FROM": "test@example.net"})
+    async def test_password_reset_email_expiry_and_login(self, send):
+        email = self.user["email"]
+        address = {"email": email.upper()}
+        forgot = "/api/auth/forgot-password"
+        reset = "/api/auth/reset-password"
+        now = server.utcnow().replace(microsecond=0)
+        with patch.object(server, "utcnow", return_value=now), patch.object(server.secrets, "randbelow", return_value=123):
+            requested = await self.http.post(forgot, json=address)
+            unknown = await self.http.post(forgot, json={"email": "unknown@example.com"})
+            self.assertEqual(requested.status_code, 200)
+            self.assertEqual(requested.json(), unknown.json())
+            await self.http.post(forgot, json=address)
+            send.assert_called_once()
+            message = send.call_args.kwargs["json"]
+            self.assertEqual(message["to"], [email])
+            self.assertIn("000123", message["text"])
+            self.assertIn("10 minutes", message["html"])
+            user = self.database.users.find_one({"email": email})
+            self.assertEqual(user["password_reset"]["expires"], now + timedelta(minutes=10))
+            self.assertNotIn("password_reset", server.safe_user(user))
+
+        data = {**address, "otp": "000123", "password": "a-new-password"}
+        with patch.object(server, "utcnow", return_value=now + timedelta(minutes=10)):
+            self.assertEqual((await self.http.post(reset, json=data)).status_code, 400)
+            with patch.object(server.secrets, "randbelow", return_value=456):
+                await self.http.post(forgot, json=address)
+            self.assertEqual((await self.http.post(reset, json=data)).status_code, 400)
+            data["otp"] = "000456"
+            self.assertEqual((await self.http.post(reset, json=data)).status_code, 200)
+            self.assertEqual((await self.http.post(reset, json=data)).status_code, 400)
+        self.assertFalse(self.database.sessions.count_documents({"user_id": self.user["id"]}))
+        for password, expected in [(self.password, 401), (data["password"], 200)]:
+            response = await self.http.post("/api/auth/login", json={**address, "password": password})
+            self.assertEqual(response.status_code, expected)
+
+    @patch("server.send_password_reset_email")
+    async def test_password_reset_attempt_limit_and_email_retry(self, send):
+        address = {"email": self.user["email"]}
+        send.side_effect = server.EmailDeliveryError("test")
+        self.assertEqual((await self.http.post("/api/auth/forgot-password", json=address)).status_code, 503)
+        send.side_effect = None
+        self.assertEqual((await self.http.post("/api/auth/forgot-password", json=address)).status_code, 200)
+        code = send.call_args.args[1]
+        wrong = "000000" if code != "000000" else "999999"
+        for guess in [wrong] * 5 + [code]:
+            payload = {**address, "otp": guess, "password": "replacement"}
+            self.assertEqual((await self.http.post("/api/auth/reset-password", json=payload)).status_code, 400)
+
     async def search_request(self, headers=None):
         return await self.http.post('/api/search', headers=headers or self.headers, json=self.search)
 

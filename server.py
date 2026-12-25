@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import quote
 from typing import Literal, Optional
 import asyncio
+import hmac
 from contextlib import suppress
 import logging
 import re
@@ -31,10 +32,10 @@ from pymongo.errors import DuplicateKeyError
 
 try:
     from .legal_pages import PRIVACY_POLICY_HTML, TERMS_OF_USE_HTML
-    from .email_service import EmailConfigurationError, EmailDeliveryError, send_verification_email
+    from .email_service import EmailConfigurationError, EmailDeliveryError, send_verification_email, send_password_reset_email
 except ImportError:  # Supports `cd backend && uvicorn server:app`.
     from legal_pages import PRIVACY_POLICY_HTML, TERMS_OF_USE_HTML
-    from email_service import EmailConfigurationError, EmailDeliveryError, send_verification_email
+    from email_service import EmailConfigurationError, EmailDeliveryError, send_verification_email, send_password_reset_email
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -131,6 +132,10 @@ class EmailVerificationRequest(BaseModel):
     email: EmailStr
 
 
+class PasswordResetRequest(AuthRegister):
+    otp: str = Field(pattern=r"^[0-9]{6}$")
+
+
 class SearchRequest(BaseModel):
     dish_name: str = Field(min_length=1, max_length=160)
     latitude: float = Field(ge=-90, le=90)
@@ -209,6 +214,7 @@ def safe_user(user: dict) -> dict:
         "legacy_quota_migrated",
         "legacy_quota_id",
         "password_hash",
+        "password_reset",
         "email_verification_token",
         "email_verification_expires",
         "email_verification_sent_at",
@@ -865,6 +871,60 @@ async def auth_register(data: AuthRegister, credentials: Optional[HTTPAuthorizat
         "message": "Account created. Please verify your email address to continue.",
         "resend_cooldown_seconds": EMAIL_VERIFICATION_RESEND_COOLDOWN_SECONDS,
     }
+
+
+def reset_digest(request_id: str, code: str) -> str:
+    message = f"password-reset:{request_id}:{code}".encode()
+    return hmac.digest(JWT_SECRET.encode(), message, "sha256").hex()
+
+
+@auth_router.post("/forgot-password")
+async def forgot_password(data: EmailVerificationRequest):
+    email = str(data.email).strip().lower()
+    now = utcnow()
+    request_id = uuid.uuid4().hex
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    result = await users_collection.update_one(
+        {"email": email, "is_anonymous": False, "password_hash": {"$type": "string"},
+         "$or": [{"password_reset": {"$exists": False}},
+                 {"password_reset.sent_at": {"$lte": now - timedelta(minutes=1)}}]},
+        {"$set": {"password_reset": {
+            "id": request_id, "digest": reset_digest(request_id, code), "attempts": 0,
+            "sent_at": now, "expires": now + timedelta(minutes=10),
+        }}},
+    )
+    if result.modified_count:
+        try:
+            await asyncio.to_thread(send_password_reset_email, email, code, request_id)
+        except (EmailConfigurationError, EmailDeliveryError):
+            await users_collection.update_one(
+                {"email": email, "password_reset.id": request_id}, {"$unset": {"password_reset": ""}},
+            )
+            raise HTTPException(status_code=503, detail="Email delivery failed. Please try again.")
+    return {"message": "If an account exists, a reset code will be sent."}
+
+
+@auth_router.post("/reset-password")
+async def reset_password(data: PasswordResetRequest):
+    email = str(data.email).strip().lower()
+    active = {"email": email, "is_anonymous": False, "password_reset.expires": {"$gt": utcnow()},
+              "password_reset.attempts": {"$lt": 5}}
+    account = await users_collection.find_one_and_update(active, {"$inc": {"password_reset.attempts": 1}})
+    invalid = HTTPException(status_code=400, detail="Invalid or expired code. Please request a new code.")
+    if not account:
+        raise invalid
+    challenge = account["password_reset"]
+    if not hmac.compare_digest(challenge["digest"], reset_digest(challenge["id"], data.otp)):
+        raise invalid
+    password_hash = await asyncio.to_thread(pwd_context.hash, data.password)
+    result = await users_collection.update_one(
+        {"id": account["id"], "password_reset.id": challenge["id"], "password_reset.expires": {"$gt": utcnow()}},
+        {"$set": {"password_hash": password_hash}, "$unset": {"password_reset": ""}},
+    )
+    if not result.modified_count:
+        raise invalid
+    await sessions_collection.delete_many({"user_id": account["id"]})
+    return {"message": "Password updated. You can now sign in."}
 
 
 @auth_router.post("/login")
