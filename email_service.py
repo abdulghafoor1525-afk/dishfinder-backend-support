@@ -74,7 +74,24 @@ def send_verification_email(email: str, verification_token: str) -> None:
 def send_password_reset_email(email: str, code: str, request_id: str) -> None:
     message = (f"Your DishFinder password reset code is {code}. It expires in 10 minutes. "
                "If you did not request a password reset, you can ignore this email.")
-    _send(email, "Reset your DishFinder password", message, f"<p>{escape(message)}</p>",
+    html = f"""<!doctype html>
+<html lang="en"><body style="margin:0;background:#f5f3ef;color:#303743;font-family:Arial,sans-serif">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:28px 12px">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;background:#ffffff;border-radius:16px">
+    <tr><td style="padding:20px 28px;background:#303743;color:#e6d5bb;border-radius:16px 16px 0 0;font-size:23px;font-weight:bold">DishFinder</td></tr>
+    <tr><td style="padding:28px">
+      <h1 style="margin:0 0 12px;font-size:25px">Reset your password</h1>
+      <p style="margin:0 0 20px;font-size:16px;line-height:1.5">Enter this code in the DishFinder app to choose a new password.</p>
+      <div style="padding:20px 8px;text-align:center;background:#f5f1ea;border-radius:10px">
+        <p style="margin:0 0 8px;color:#514a42;font-size:14px">Your reset code</p>
+        <strong style="font-family:monospace;font-size:34px;letter-spacing:5px">{escape(code)}</strong>
+      </div>
+      <p style="margin:16px 0 24px;text-align:center;font-size:14px">This code expires in <strong>10 minutes</strong>.</p>
+      <p style="border-top:1px solid #e8e5df;padding-top:18px;margin:0;color:#535965;font-size:14px;line-height:1.5">If you didn’t request a password reset, you can ignore this email. Keep this code private.</p>
+    </td></tr>
+  </table>
+</td></tr></table></body></html>"""
+    _send(email, "Reset your DishFinder password", message, html,
           f"password-reset-{request_id}")
 
 

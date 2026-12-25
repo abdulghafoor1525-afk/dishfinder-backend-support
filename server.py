@@ -881,11 +881,12 @@ def reset_digest(request_id: str, code: str) -> str:
 @auth_router.post("/forgot-password")
 async def forgot_password(data: EmailVerificationRequest):
     email = str(data.email).strip().lower()
+    registered = {"email": email, "is_anonymous": False, "password_hash": {"$type": "string"}}
     now = utcnow()
     request_id = uuid.uuid4().hex
     code = f"{secrets.randbelow(1_000_000):06d}"
     result = await users_collection.update_one(
-        {"email": email, "is_anonymous": False, "password_hash": {"$type": "string"},
+        {**registered,
          "$or": [{"password_reset": {"$exists": False}},
                  {"password_reset.sent_at": {"$lte": now - timedelta(minutes=1)}}]},
         {"$set": {"password_reset": {
@@ -901,7 +902,9 @@ async def forgot_password(data: EmailVerificationRequest):
                 {"email": email, "password_reset.id": request_id}, {"$unset": {"password_reset": ""}},
             )
             raise HTTPException(status_code=503, detail="Email delivery failed. Please try again.")
-    return {"message": "If an account exists, a reset code will be sent."}
+    elif not await users_collection.find_one(registered, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="We couldn’t find a DishFinder account with this email address. Check the spelling or try another address.")
+    return {"message": "Check your email for your six-digit reset code."}
 
 
 @auth_router.post("/reset-password")
