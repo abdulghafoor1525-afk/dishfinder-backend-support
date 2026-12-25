@@ -88,10 +88,14 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
 
         data = {**address, "otp": "000123", "password": "a-new-password"}
         with patch.object(server, "utcnow", return_value=now + timedelta(minutes=10)):
-            self.assertEqual((await self.http.post(reset, json=data)).status_code, 400)
+            expired = await self.http.post(reset, json=data)
+            self.assertEqual(expired.status_code, 400)
+            self.assertEqual(expired.json()["detail"], "Your verification code has expired. Please request a new code to continue.")
             with patch.object(server.secrets, "randbelow", return_value=456):
                 await self.http.post(forgot, json=address)
-            self.assertEqual((await self.http.post(reset, json=data)).status_code, 400)
+            incorrect = await self.http.post(reset, json=data)
+            self.assertEqual(incorrect.status_code, 400)
+            self.assertEqual(incorrect.json()["detail"], "The verification code you entered is incorrect. Please check and try again.")
             data["otp"] = "000456"
             self.assertEqual((await self.http.post(reset, json=data)).status_code, 200)
             self.assertEqual((await self.http.post(reset, json=data)).status_code, 400)

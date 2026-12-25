@@ -913,15 +913,27 @@ async def reset_password(data: PasswordResetRequest):
     active = {"email": email, "is_anonymous": False, "password_reset.expires": {"$gt": utcnow()},
               "password_reset.attempts": {"$lt": 5}}
     account = await users_collection.find_one_and_update(active, {"$inc": {"password_reset.attempts": 1}})
-    invalid = HTTPException(status_code=400, detail="Invalid or expired code. Please request a new code.")
+    invalid = HTTPException(status_code=400, detail="The verification code you entered is incorrect. Please check and try again.")
+    expired = HTTPException(status_code=400, detail="Your verification code has expired. Please request a new code to continue.")
     if not account:
+        challenge = await users_collection.find_one(
+            {"email": email, "is_anonymous": False}, {"password_reset": 1},
+        )
+        reset = (challenge or {}).get("password_reset", {})
+        if reset.get("expires") and reset["expires"] <= utcnow():
+            raise expired
+        if reset.get("attempts", 0) >= 5:
+            raise HTTPException(status_code=400, detail="Too many attempts. Please request a new code to continue.")
         raise invalid
     challenge = account["password_reset"]
     if not hmac.compare_digest(challenge["digest"], reset_digest(challenge["id"], data.otp)):
         raise invalid
     password_hash = await asyncio.to_thread(pwd_context.hash, data.password)
+    now = utcnow()
+    if challenge["expires"] <= now:
+        raise expired
     result = await users_collection.update_one(
-        {"id": account["id"], "password_reset.id": challenge["id"], "password_reset.expires": {"$gt": utcnow()}},
+        {"id": account["id"], "password_reset.id": challenge["id"], "password_reset.expires": {"$gt": now}},
         {"$set": {"password_hash": password_hash}, "$unset": {"password_reset": ""}},
     )
     if not result.modified_count:
