@@ -181,6 +181,7 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.database.search_history.count_documents({}), 0)
 
     async def test_guest_import_retry_and_logout(self):
+        self.search["country_code"] = "RO"
         self.mock_provider()
         headers = await self.guest_headers()
         self.database.users.update_one({'id': self.user['id']}, {'$set': {'search_count': 1}})
@@ -192,6 +193,7 @@ class AccountAccessTests(unittest.IsolatedAsyncioTestCase):
             account = {**headers, 'Authorization': 'Bearer ' + login.json()['access_token']}
             imported = await self.http.post('/api/search-history/me', headers=account, json=[item])
             self.assertEqual(len(imported.json()['history']), 1)
+            self.assertEqual(imported.json()['history'][0]['country_code'], 'RO')
         self.assertEqual((await self.search_request(account)).status_code, 200)
         await self.http.post('/api/auth/logout', headers=account)
         self.assertEqual((await self.search_request(headers)).status_code, 403)
