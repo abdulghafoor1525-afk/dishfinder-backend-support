@@ -137,6 +137,7 @@ class PasswordResetRequest(AuthRegister):
 
 
 class SearchRequest(BaseModel):
+    country_code: Optional[str] = Field(default=None, pattern=r"^[A-Z]{2}$")
     dish_name: str = Field(min_length=1, max_length=160)
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
